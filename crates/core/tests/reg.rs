@@ -104,7 +104,7 @@ fn write_raw_dword(hkey: HKEY, path: &str, value: &str, data: u32) {
     let mut disposition = REG_CREATE_KEY_DISPOSITION(0);
 
     // Create key
-    unsafe {
+    let create_result = unsafe {
         RegCreateKeyExW(
             hkey,
             windows::core::PCWSTR(path_wide.as_ptr()),
@@ -117,9 +117,10 @@ fn write_raw_dword(hkey: HKEY, path: &str, value: &str, data: u32) {
             Some(&mut disposition),
         )
     };
+    assert!(create_result.is_ok(), "RegCreateKeyExW failed: {:?}", create_result);
 
     let data_bytes = data.to_le_bytes();
-    unsafe {
+    let set_result = unsafe {
         RegSetValueExW(
             subkey,
             windows::core::PCWSTR(value_wide.as_ptr()),
@@ -128,8 +129,10 @@ fn write_raw_dword(hkey: HKEY, path: &str, value: &str, data: u32) {
             Some(&data_bytes),
         )
     };
+    assert!(set_result.is_ok(), "RegSetValueExW failed: {:?}", set_result);
 
-    unsafe { windows::Win32::System::Registry::RegCloseKey(subkey) };
+    let close_result = unsafe { windows::Win32::System::Registry::RegCloseKey(subkey) };
+    assert!(close_result.is_ok(), "RegCloseKey failed: {:?}", close_result);
 }
 
 #[test]

@@ -1,9 +1,7 @@
 use gameboost_core::config::{Config, GameProfile, Settings};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use tempfile::NamedTempFile;
-use serde_json::json;
 
 #[test]
 fn toml_round_trip_with_spaces_and_backslashes() {

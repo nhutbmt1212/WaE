@@ -1,8 +1,10 @@
 use crate::blacklist::is_protected;
 use crate::optimizer::{ApplyCtx, Optimizer};
+use crate::process::exe_basename;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, GetLastError};
+use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::{
     GetPriorityClass, GetProcessAffinityMask, GetProcessInformation, OpenProcess,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -11,6 +13,34 @@ use windows::Win32::System::Threading::{
     SetPriorityClass, SetProcessAffinityMask, SetProcessInformation,
     HIGH_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, REALTIME_PRIORITY_CLASS,
 };
+
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+/// Internal helper: check if a PID corresponds to a protected process.
+/// Used by all three CPU optimizers before attempting OpenProcess.
+pub(crate) fn ensure_not_protected(pid: u32) -> Result<()> {
+    let exe_name = exe_basename(pid).unwrap_or_default();
+    if is_protected(&exe_name) {
+        bail!("process {} (pid {}) is protected", exe_name, pid);
+    }
+    Ok(())
+}
+
+/// Returns true if the OpenProcess error indicates a genuinely stale PID (process gone).
+/// Returns false for access denied or other errors that should be reported.
+fn is_stale_pid_error() -> bool {
+    let err = unsafe { GetLastError() };
+    // ERROR_INVALID_PARAMETER (87) typically means the PID doesn't exist
+    // Other "process gone" codes could be added here if needed
+    err.0 == ERROR_INVALID_PARAMETER
+}
+
+/// Get the system processor count for affinity validation.
+fn get_processor_count() -> usize {
+    let mut sys_info = SYSTEM_INFO::default();
+    unsafe { GetSystemInfo(&mut sys_info) };
+    sys_info.dwNumberOfProcessors as usize
+}
 
 /// Optimizer for CPU priority (cpu_priority)
 pub struct PriorityOptimizer;
@@ -38,39 +68,38 @@ impl Optimizer for PriorityOptimizer {
         let mut entries = Vec::new();
 
         for &pid in &ctx.game_pids {
-            // Skip stale PIDs (process gone)
+            // Blacklist check BEFORE OpenProcess
+            ensure_not_protected(pid)?;
+
+            // Open process with required access
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, false, pid) };
             let handle = match handle {
                 Ok(h) => h,
-                Err(_) => continue, // stale PID, skip silently
+                Err(_) => {
+                    if is_stale_pid_error() {
+                        continue; // stale PID, skip silently
+                    }
+                    bail!("OpenProcess failed for pid {}: access denied or other error", pid);
+                }
             };
-
-            // Check if process is protected
-            let exe_name = crate::process::exe_basename(pid).unwrap_or_default();
-            if is_protected(&exe_name) {
-                unsafe { CloseHandle(handle) }.ok();
-                bail!("process {} (pid {}) is protected", exe_name, pid);
-            }
 
             // Get current priority
             let old_priority = unsafe { GetPriorityClass(handle) };
 
             // Set new priority
             let result = unsafe { SetPriorityClass(handle, target_priority) };
-            unsafe { CloseHandle(handle) }.ok();
 
             if !result.is_ok() {
+                unsafe { CloseHandle(handle) }.ok();
                 bail!("SetPriorityClass failed for pid {}", pid);
             }
 
-            // Verify the priority was actually changed (Windows may silently ignore REALTIME_PRIORITY_CLASS without privilege)
-            let verify_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
-            if let Ok(verify_handle) = verify_handle {
-                let new_priority = unsafe { GetPriorityClass(verify_handle) };
-                unsafe { CloseHandle(verify_handle) }.ok();
-                if new_priority != target_priority.0 {
-                    bail!("SetPriorityClass succeeded but priority not changed (got {:#x}, expected {:#x}) for pid {}", new_priority, target_priority.0, pid);
-                }
+            // Verify the priority was actually changed using the SAME handle
+            let new_priority = unsafe { GetPriorityClass(handle) };
+            unsafe { CloseHandle(handle) }.ok();
+
+            if new_priority != target_priority.0 {
+                bail!("SetPriorityClass succeeded but priority not changed (got {:#x}, expected {:#x}) for pid {}", new_priority, target_priority.0, pid);
             }
 
             entries.push(json!({ "pid": pid, "old_priority": old_priority }));
@@ -112,20 +141,21 @@ impl Optimizer for EcoQosOptimizer {
         let mut entries = Vec::new();
 
         for &pid in &ctx.game_pids {
+            // Blacklist check BEFORE OpenProcess
+            ensure_not_protected(pid)?;
+
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, false, pid) };
             let handle = match handle {
                 Ok(h) => h,
-                Err(_) => continue, // stale PID, skip silently
+                Err(_) => {
+                    if is_stale_pid_error() {
+                        continue; // stale PID, skip silently
+                    }
+                    bail!("OpenProcess failed for pid {}: access denied or other error", pid);
+                }
             };
 
-            // Check if process is protected
-            let exe_name = crate::process::exe_basename(pid).unwrap_or_default();
-            if is_protected(&exe_name) {
-                unsafe { CloseHandle(handle) }.ok();
-                bail!("process {} (pid {}) is protected", exe_name, pid);
-            }
-
-            // Get current power throttling state
+            // Get current power throttling state (MUST succeed to snapshot exact state for revert)
             let mut old_state = PROCESS_POWER_THROTTLING_STATE {
                 Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                 ControlMask: 0,
@@ -139,7 +169,12 @@ impl Optimizer for EcoQosOptimizer {
                     std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
                 )
             };
-            let had_override = result.is_ok() && old_state.ControlMask != 0;
+            if !result.is_ok() {
+                unsafe { CloseHandle(handle) }.ok();
+                bail!("GetProcessInformation failed for pid {}: cannot snapshot power throttling state", pid);
+            }
+
+            let had_override = old_state.ControlMask != 0;
 
             // Disable throttling: set ControlMask with EXECUTION_SPEED, StateMask = 0
             let new_state = PROCESS_POWER_THROTTLING_STATE {
@@ -161,7 +196,13 @@ impl Optimizer for EcoQosOptimizer {
                 bail!("SetProcessInformation failed for pid {}", pid);
             }
 
-            entries.push(json!({ "pid": pid, "had_override": had_override }));
+            // Store full old state for exact revert
+            entries.push(json!({
+                "pid": pid,
+                "had_override": had_override,
+                "old_control_mask": old_state.ControlMask,
+                "old_state_mask": old_state.StateMask,
+            }));
         }
 
         Ok(json!({ "entries": entries }))
@@ -175,17 +216,31 @@ impl Optimizer for EcoQosOptimizer {
 
         for entry in entries.unwrap() {
             let pid = entry.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let _had_override = entry.get("had_override").and_then(|v| v.as_bool()).unwrap_or(false);
+            let had_override = entry.get("had_override").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            // Read old masks from undo blob (backward compatible: missing = 0)
+            let old_control_mask = entry.get("old_control_mask").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let old_state_mask = entry.get("old_state_mask").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
 
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, false, pid) };
             if let Ok(handle) = handle {
-                // Clear the override by setting ControlMask = 0
-                let clear_state = PROCESS_POWER_THROTTLING_STATE {
-                    Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                    ControlMask: 0,
-                    StateMask: 0,
-                };
-                unsafe { SetProcessInformation(handle, ProcessPowerThrottling, &clear_state as *const _ as *const _, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32) }.ok();
+                if had_override {
+                    // Restore exact prior state
+                    let restore_state = PROCESS_POWER_THROTTLING_STATE {
+                        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                        ControlMask: old_control_mask,
+                        StateMask: old_state_mask,
+                    };
+                    unsafe { SetProcessInformation(handle, ProcessPowerThrottling, &restore_state as *const _ as *const _, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32) }.ok();
+                } else {
+                    // No prior override: clear it
+                    let clear_state = PROCESS_POWER_THROTTLING_STATE {
+                        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                        ControlMask: 0,
+                        StateMask: 0,
+                    };
+                    unsafe { SetProcessInformation(handle, ProcessPowerThrottling, &clear_state as *const _ as *const _, std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32) }.ok();
+                }
                 unsafe { CloseHandle(handle) }.ok();
             }
             // Stale PIDs are skipped silently
@@ -221,6 +276,14 @@ impl Optimizer for AffinityOptimizer {
             return Ok(json!({ "entries": [] }));
         }
 
+        // Validate reserved_cores against system processor count
+        let processor_count = get_processor_count();
+        for &core in &reserved_cores {
+            if core >= processor_count {
+                bail!("reserved_cores contains core index {} but system only has {} processors", core, processor_count);
+            }
+        }
+
         // Build mask from reserved cores
         let mut game_mask = 0usize;
         for core in &reserved_cores {
@@ -230,18 +293,19 @@ impl Optimizer for AffinityOptimizer {
         let mut entries = Vec::new();
 
         for &pid in &ctx.game_pids {
+            // Blacklist check BEFORE OpenProcess
+            ensure_not_protected(pid)?;
+
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, false, pid) };
             let handle = match handle {
                 Ok(h) => h,
-                Err(_) => continue, // stale PID, skip silently
+                Err(_) => {
+                    if is_stale_pid_error() {
+                        continue; // stale PID, skip silently
+                    }
+                    bail!("OpenProcess failed for pid {}: access denied or other error", pid);
+                }
             };
-
-            // Check if process is protected
-            let exe_name = crate::process::exe_basename(pid).unwrap_or_default();
-            if is_protected(&exe_name) {
-                unsafe { CloseHandle(handle) }.ok();
-                bail!("process {} (pid {}) is protected", exe_name, pid);
-            }
 
             // Get current affinity mask
             let mut old_mask = 0usize;
@@ -254,10 +318,19 @@ impl Optimizer for AffinityOptimizer {
 
             // Set new affinity mask (game mask = ONLY reserved cores)
             let result = unsafe { SetProcessAffinityMask(handle, game_mask) };
+            if !result.is_ok() {
+                unsafe { CloseHandle(handle) }.ok();
+                bail!("SetProcessAffinityMask failed for pid {}", pid);
+            }
+
+            // Verify the affinity mask actually stuck
+            let mut verify_mask = 0usize;
+            let mut verify_system_mask = 0usize;
+            let verify_result = unsafe { GetProcessAffinityMask(handle, &mut verify_mask, &mut verify_system_mask) };
             unsafe { CloseHandle(handle) }.ok();
 
-            if !result.is_ok() {
-                bail!("SetProcessAffinityMask failed for pid {}", pid);
+            if !verify_result.is_ok() || verify_mask != game_mask {
+                bail!("SetProcessAffinityMask succeeded but mask not applied (got {:#x}, expected {:#x}) for pid {}", verify_mask, game_mask, pid);
             }
 
             entries.push(json!({ "pid": pid, "old_mask": old_mask }));
@@ -284,5 +357,20 @@ impl Optimizer for AffinityOptimizer {
             // Stale PIDs are skipped silently
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The gate runs before OpenProcess in every CPU optimizer. We can't open
+    /// a real csrss/lsass in tests, but the gate decides purely on the exe
+    /// basename that exe_basename(pid) resolves — here we pin that decision
+    /// through is_protected, which the gate delegates to.
+    #[test]
+    fn gate_refuses_names_matching_protected_list() {
+        assert!(crate::blacklist::is_protected("csrss.exe"));
+        assert!(crate::blacklist::is_protected("LSASS.EXE"));
+        assert!(crate::blacklist::is_protected("C:\\Windows\\System32\\lsass.exe"));
+        assert!(!crate::blacklist::is_protected("cmd.exe"));
     }
 }
