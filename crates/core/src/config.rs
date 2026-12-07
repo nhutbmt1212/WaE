@@ -3,14 +3,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub games: Vec<GameProfile>,
     pub settings: Settings,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameProfile {
     pub name: String,
@@ -19,42 +19,12 @@ pub struct GameProfile {
     pub tier_settings: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub background_processes: Vec<String>,
     pub suspended_processes: Vec<String>,
     pub stopped_services: Vec<String>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            games: Vec::new(),
-            settings: Settings::default(),
-        }
-    }
-}
-
-impl Default for GameProfile {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            exes: Vec::new(),
-            enabled_tiers: BTreeSet::new(),
-            tier_settings: BTreeMap::new(),
-        }
-    }
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            background_processes: Vec::new(),
-            suspended_processes: Vec::new(),
-            stopped_services: Vec::new(),
-        }
-    }
 }
 
 impl Config {
