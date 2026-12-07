@@ -57,7 +57,7 @@ pub fn descendant_pids(roots: &[u32]) -> Vec<u32> {
     }
 
     // For each process, check if any ancestor is in roots
-    for (pid, _) in system.processes() {
+    for pid in system.processes().keys() {
         let pid_u32 = pid.as_u32();
         if root_set.contains(&pid_u32) {
             continue; // exclude roots

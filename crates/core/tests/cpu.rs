@@ -127,14 +127,15 @@ fn cpu_priority_apply_revert_realtime() {
     // REALTIME_PRIORITY_CLASS requires SeIncreaseBasePriorityPrivilege (admin rights)
     // If we don't have it, apply should fail with an error
     let result = optimizer.apply(&ctx);
-    if result.is_err() {
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("SetPriorityClass failed") || err.contains("Access denied") || err.contains("privilege") || err.contains("priority not changed"),
-            "realtime apply should fail with permission error, got: {}", err);
-        return; // Test passes - we correctly rejected the unsupported operation
-    }
-
-    let undo = result.expect("apply should succeed if we have privilege");
+    let undo = match result {
+        Err(err) => {
+            let err = err.to_string();
+            assert!(err.contains("SetPriorityClass failed") || err.contains("Access denied") || err.contains("privilege") || err.contains("priority not changed"),
+                "realtime apply should fail with permission error, got: {}", err);
+            return; // Test passes - we correctly rejected the unsupported operation
+        }
+        Ok(undo) => undo, // apply succeeded if we have privilege
+    };
 
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.expect("OpenProcess");
     let priority = unsafe { GetPriorityClass(handle) };

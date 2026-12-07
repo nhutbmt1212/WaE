@@ -75,7 +75,7 @@ fn find_game_pids_exact_full_path_no_substring_match() {
     let full_path = full_exe.to_string_lossy().to_string();
 
     // Exact full path SHOULD match
-    let pids_exact = find_game_pids(&[full_path.clone()]);
+    let pids_exact = find_game_pids(std::slice::from_ref(&full_path));
     assert!(
         pids_exact.contains(&pid),
         "find_game_pids should match exact full path: {}",
@@ -84,7 +84,7 @@ fn find_game_pids_exact_full_path_no_substring_match() {
 
     // Extended path with suffix (substring of real path) should NOT match
     let extended_path = format!("{}.backup", full_path);
-    let pids_substring = find_game_pids(&[extended_path.clone()]);
+    let pids_substring = find_game_pids(std::slice::from_ref(&extended_path));
     assert!(
         !pids_substring.contains(&pid),
         "find_game_pids should NOT match substring/extended path: {}",
