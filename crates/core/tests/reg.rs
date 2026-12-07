@@ -1,7 +1,13 @@
 use gameboost_core::reg::{
     delete_key, delete_value, read_dword, read_sz, write_dword, write_sz,
 };
-use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, KEY_WOW64_64KEY, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, RegCreateKeyExW, RegSetValueExW,
+    REG_CREATE_KEY_DISPOSITION,
+};
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
 
 const TEST_ROOT: &str = r"Software\GameBoostTest";
 
@@ -88,4 +94,67 @@ fn delete_key_removes_subkey() {
     // Key should be gone - reading should return None (key doesn't exist)
     let after = read_dword(HKEY_CURRENT_USER, path, "TestValue").unwrap();
     assert_eq!(after, None);
+}
+
+/// Helper to write a raw DWORD value directly via RegSetValueExW (bypasses our helpers).
+fn write_raw_dword(hkey: HKEY, path: &str, value: &str, data: u32) {
+    let path_wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+    let value_wide: Vec<u16> = OsStr::new(value).encode_wide().chain(Some(0)).collect();
+    let mut subkey = HKEY::default();
+    let mut disposition = REG_CREATE_KEY_DISPOSITION(0);
+
+    // Create key
+    unsafe {
+        RegCreateKeyExW(
+            hkey,
+            windows::core::PCWSTR(path_wide.as_ptr()),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+            None,
+            &mut subkey,
+            Some(&mut disposition),
+        )
+    };
+
+    let data_bytes = data.to_le_bytes();
+    unsafe {
+        RegSetValueExW(
+            subkey,
+            windows::core::PCWSTR(value_wide.as_ptr()),
+            0,
+            REG_DWORD,
+            Some(&data_bytes),
+        )
+    };
+
+    unsafe { windows::Win32::System::Registry::RegCloseKey(subkey) };
+}
+
+#[test]
+fn delete_value_on_nonexistent_key_is_ok_and_does_not_create_key() {
+    let guard = TestKeyGuard::new("delete_value_no_key");
+    let path = guard.full_path();
+
+    // Path has never been created - delete_value should return Ok without creating the key
+    let result = delete_value(HKEY_CURRENT_USER, path, "AnyValue");
+    assert!(result.is_ok());
+
+    // Verify the key was NOT created by trying to read a value from it
+    let read_result = read_dword(HKEY_CURRENT_USER, path, "AnyValue").unwrap();
+    assert_eq!(read_result, None, "Key should not have been created");
+}
+
+#[test]
+fn read_sz_on_reg_dword_value_returns_error() {
+    let guard = TestKeyGuard::new("read_sz_on_dword");
+    let path = guard.full_path();
+
+    // Write a DWORD value directly (REG_DWORD type)
+    write_raw_dword(HKEY_CURRENT_USER, path, "TestDword", 0x12345678);
+
+    // read_sz should fail (return error) because the value is not a string type
+    let result = read_sz(HKEY_CURRENT_USER, path, "TestDword");
+    assert!(result.is_err(), "read_sz on REG_DWORD should return error, got: {:?}", result);
 }
