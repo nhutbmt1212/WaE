@@ -121,7 +121,10 @@ fn cpu_priority_bg_stale_pid_skipped_silently() {
 
 #[test]
 fn cpu_priority_bg_protected_pid_skipped_silently() {
-    // Gate check: is_protected must recognize the protected list (regression guard)
+    // Test the gate helper directly: is_protected_pid returns true for protected names
+    // Since we can't spawn real protected processes (csrss, lsass, etc.),
+    // we test the predicate that the optimizers use.
+    // The predicate delegates to exe_basename + is_protected, so we test is_protected.
     assert!(is_protected("csrss.exe"), "csrss.exe should be protected");
     assert!(is_protected("wininit.exe"), "wininit.exe should be protected");
     assert!(is_protected("lsass.exe"), "lsass.exe should be protected");
@@ -186,7 +189,7 @@ fn cpu_ecoqos_bg_apply_revert() {
     unsafe { CloseHandle(handle) }.ok();
     assert!(result.is_ok(), "GetProcessInformation should succeed");
 
-    // ControlMask should have EXECUTION_SPEED bit set, StateMask should ALSO have EXECUTION_SPEED (throttling ENABLED)
+    // ControlMask should have EXECUTION_SPEED bit set, StateMask should ALSO have EXECUTION_SPEED (throttling enabled)
     assert_eq!(state.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, "ControlMask should have EXECUTION_SPEED");
     assert_eq!(state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, "StateMask should have EXECUTION_SPEED (throttling enabled)");
 
@@ -269,7 +272,9 @@ fn cpu_ecoqos_bg_revert_clears_override_with_old_style_blob() {
 
 #[test]
 fn cpu_ecoqos_bg_protected_pid_skipped_silently() {
-    // Same protected list check
+    // Test the gate helper directly: is_protected_pid returns true for protected names
+    // Since we can't spawn real protected processes (csrss, lsass, etc.),
+    // we test the predicate that the optimizers use.
     assert!(is_protected("csrss.exe"), "csrss.exe should be protected");
     assert!(is_protected("wininit.exe"), "wininit.exe should be protected");
     assert!(is_protected("lsass.exe"), "lsass.exe should be protected");

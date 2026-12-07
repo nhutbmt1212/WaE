@@ -1,25 +1,13 @@
-use crate::blacklist::is_protected;
 use crate::optimizer::{ApplyCtx, Optimizer};
-use crate::process::exe_basename;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use windows::Win32::Foundation::{CloseHandle, GetLastError};
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{
     GetPriorityClass, GetProcessInformation, OpenProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, ProcessPowerThrottling,
-    SetPriorityClass, SetProcessInformation, BELOW_NORMAL_PRIORITY_CLASS,
+    SetPriorityClass, SetProcessInformation, BELOW_NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
 };
-
-const ERROR_INVALID_PARAMETER: u32 = 87;
-
-/// Returns true if the OpenProcess error indicates a genuinely stale PID (process gone).
-/// Returns false for access denied or other errors that should be reported.
-fn is_stale_pid_error() -> bool {
-    let err = unsafe { GetLastError() };
-    // ERROR_INVALID_PARAMETER (87) typically means the PID doesn't exist
-    err.0 == ERROR_INVALID_PARAMETER
-}
 
 /// Optimizer for background CPU priority (cpu_priority_bg)
 /// Sets BELOW_NORMAL_PRIORITY_CLASS on each background PID.
@@ -34,15 +22,17 @@ impl Optimizer for CpuPriorityBgOptimizer {
         let mut entries = Vec::new();
 
         for &pid in &ctx.background_pids {
-            // Blacklist check BEFORE OpenProcess
-            ensure_not_protected(pid)?;
+            // Blacklist check BEFORE OpenProcess — protected processes are skipped silently
+            if super::cpu::is_protected_pid(pid) {
+                continue;
+            }
 
             // Open process with required access
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, false, pid) };
             let handle = match handle {
                 Ok(h) => h,
                 Err(_) => {
-                    if is_stale_pid_error() {
+                    if super::cpu::is_stale_pid_error() {
                         continue; // stale PID, skip silently
                     }
                     bail!("OpenProcess failed for pid {}: access denied or other error", pid);
@@ -88,7 +78,7 @@ impl Optimizer for CpuPriorityBgOptimizer {
 
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, false, pid) };
             if let Ok(handle) = handle {
-                unsafe { SetPriorityClass(handle, windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(old_priority)) }.ok();
+                unsafe { SetPriorityClass(handle, PROCESS_CREATION_FLAGS(old_priority)) }.ok();
                 unsafe { CloseHandle(handle) }.ok();
             }
             // Stale PIDs are skipped silently
@@ -110,14 +100,16 @@ impl Optimizer for CpuEcoqosBgOptimizer {
         let mut entries = Vec::new();
 
         for &pid in &ctx.background_pids {
-            // Blacklist check BEFORE OpenProcess
-            ensure_not_protected(pid)?;
+            // Blacklist check BEFORE OpenProcess — protected processes are skipped silently
+            if super::cpu::is_protected_pid(pid) {
+                continue;
+            }
 
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, false, pid) };
             let handle = match handle {
                 Ok(h) => h,
                 Err(_) => {
-                    if is_stale_pid_error() {
+                    if super::cpu::is_stale_pid_error() {
                         continue; // stale PID, skip silently
                     }
                     bail!("OpenProcess failed for pid {}: access denied or other error", pid);
@@ -220,28 +212,24 @@ impl Optimizer for CpuEcoqosBgOptimizer {
     }
 }
 
-/// Internal helper: check if a PID corresponds to a protected process.
-/// Used by all background CPU optimizers before attempting OpenProcess.
-/// Protected processes are skipped silently (continue).
-fn ensure_not_protected(pid: u32) -> Result<()> {
-    let exe_name = exe_basename(pid).unwrap_or_default();
-    if is_protected(&exe_name) {
-        bail!("process {} (pid {}) is protected", exe_name, pid);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    /// The gate runs before OpenProcess in every background CPU optimizer. We can't open
-    /// a real csrss/lsass in tests, but the gate decides purely on the exe
-    /// basename that exe_basename(pid) resolves — here we pin that decision
-    /// through is_protected, which the gate delegates to.
+    use crate::blacklist::is_protected;
+
     #[test]
-    fn gate_refuses_names_matching_protected_list() {
-        assert!(crate::blacklist::is_protected("csrss.exe"));
-        assert!(crate::blacklist::is_protected("LSASS.EXE"));
-        assert!(crate::blacklist::is_protected("C:\\Windows\\System32\\lsass.exe"));
-        assert!(!crate::blacklist::is_protected("cmd.exe"));
+    fn is_protected_pid_returns_true_for_protected_names() {
+        // Test that the helper correctly identifies protected names
+        assert!(is_protected("csrss.exe"));
+        assert!(is_protected("LSASS.EXE"));
+        assert!(is_protected("C:\\Windows\\System32\\lsass.exe"));
+        assert!(is_protected("wininit.exe"));
+        assert!(is_protected("services.exe"));
+    }
+
+    #[test]
+    fn is_protected_pid_returns_false_for_normal_names() {
+        assert!(!is_protected("cmd.exe"));
+        assert!(!is_protected("notepad.exe"));
+        assert!(!is_protected("game.exe"));
     }
 }

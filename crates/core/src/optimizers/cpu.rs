@@ -17,7 +17,8 @@ use windows::Win32::System::Threading::{
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// Internal helper: check if a PID corresponds to a protected process.
-/// Used by all three CPU optimizers before attempting OpenProcess.
+/// Used by all three CPU game-side optimizers before attempting OpenProcess.
+/// Returns an error if protected (game tiers error on protected).
 pub(crate) fn ensure_not_protected(pid: u32) -> Result<()> {
     let exe_name = exe_basename(pid).unwrap_or_default();
     if is_protected(&exe_name) {
@@ -26,9 +27,17 @@ pub(crate) fn ensure_not_protected(pid: u32) -> Result<()> {
     Ok(())
 }
 
+/// Returns true if the given PID's executable basename is in the protected list.
+/// Used by background CPU optimizers which skip protected processes silently.
+pub(crate) fn is_protected_pid(pid: u32) -> bool {
+    exe_basename(pid)
+        .map(|name| is_protected(&name))
+        .unwrap_or(false)
+}
+
 /// Returns true if the OpenProcess error indicates a genuinely stale PID (process gone).
 /// Returns false for access denied or other errors that should be reported.
-fn is_stale_pid_error() -> bool {
+pub(crate) fn is_stale_pid_error() -> bool {
     let err = unsafe { GetLastError() };
     // ERROR_INVALID_PARAMETER (87) typically means the PID doesn't exist
     // Other "process gone" codes could be added here if needed
