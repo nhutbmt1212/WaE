@@ -6,7 +6,11 @@ use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use std::path::PathBuf;
 
 const GPU_PREF_TEST_ROOT: &str = r"SOFTWARE\Microsoft\DirectX\UserGpuPreferences";
-const FAKE_EXE: &str = r"C:\Games\My Game\game.exe";
+/// The ONE test path pinned by the brief — ONLY used by gpu_preference_apply_writes_correct_value
+const PINNED_EXE: &str = r"C:\Games\My Game\game.exe";
+/// Unique paths for other tests to avoid parallel interference
+const EXE_REVERT_ABSENT: &str = r"C:\Games\My Game Beta\game.exe";
+const EXE_REVERT_EXISTING: &str = r"C:\Games\My Game Gamma\game.exe";
 
 /// Clean up a test exe value
 fn cleanup_exe(exe: &str) {
@@ -45,10 +49,10 @@ fn gpu_preference_is_supported() {
 
 #[test]
 fn gpu_preference_apply_writes_correct_value() {
-    let _guard = GpuPrefTestGuard::new(FAKE_EXE);
+    let _guard = GpuPrefTestGuard::new(PINNED_EXE);
 
     let profile = GameProfile {
-        exes: vec![FAKE_EXE.to_string()],
+        exes: vec![PINNED_EXE.to_string()],
         ..Default::default()
     };
     let ctx = ApplyCtx {
@@ -62,24 +66,24 @@ fn gpu_preference_apply_writes_correct_value() {
     let undo = opt.apply(&ctx).expect("apply should succeed");
 
     // Verify the value was written correctly
-    let written = read_sz(HKEY_CURRENT_USER, GPU_PREF_TEST_ROOT, FAKE_EXE)
+    let written = read_sz(HKEY_CURRENT_USER, GPU_PREF_TEST_ROOT, PINNED_EXE)
         .expect("read_sz should succeed");
     assert_eq!(written, Some("GpuPreference=2;".to_string()));
 
     // Verify undo blob structure
     let values = undo.get("values").and_then(|v| v.as_object())
         .expect("undo blob should have values object");
-    let old_value = values.get(FAKE_EXE).expect("undo should contain the exe key");
+    let old_value = values.get(PINNED_EXE).expect("undo should contain the exe key");
     // Initially the value didn't exist, so it should be null
     assert!(old_value.is_null(), "old value should be null for non-existent value, got: {:?}", old_value);
 }
 
 #[test]
 fn gpu_preference_revert_restores_absent_value() {
-    let _guard = GpuPrefTestGuard::new(FAKE_EXE);
+    let _guard = GpuPrefTestGuard::new(EXE_REVERT_ABSENT);
 
     let profile = GameProfile {
-        exes: vec![FAKE_EXE.to_string()],
+        exes: vec![EXE_REVERT_ABSENT.to_string()],
         ..Default::default()
     };
     let ctx = ApplyCtx {
@@ -96,22 +100,22 @@ fn gpu_preference_revert_restores_absent_value() {
     opt.revert(&undo).expect("revert should succeed");
 
     // Value should be deleted (absent)
-    let after_revert = read_sz(HKEY_CURRENT_USER, GPU_PREF_TEST_ROOT, FAKE_EXE)
+    let after_revert = read_sz(HKEY_CURRENT_USER, GPU_PREF_TEST_ROOT, EXE_REVERT_ABSENT)
         .expect("read_sz should succeed");
     assert_eq!(after_revert, None, "value should be absent after revert");
 }
 
 #[test]
 fn gpu_preference_revert_restores_existing_value() {
-    let _guard = GpuPrefTestGuard::new(FAKE_EXE);
+    let _guard = GpuPrefTestGuard::new(EXE_REVERT_EXISTING);
 
     // Pre-populate with an existing value
     let existing_value = "GpuPreference=1;";
-    write_sz(HKEY_CURRENT_USER, GPU_PREF_TEST_ROOT, FAKE_EXE, existing_value)
+    write_sz(HKEY_CURRENT_USER, GPU_PREF_TEST_ROOT, EXE_REVERT_EXISTING, existing_value)
         .expect("pre-write should succeed");
 
     let profile = GameProfile {
-        exes: vec![FAKE_EXE.to_string()],
+        exes: vec![EXE_REVERT_EXISTING.to_string()],
         ..Default::default()
     };
     let ctx = ApplyCtx {
@@ -125,21 +129,21 @@ fn gpu_preference_revert_restores_existing_value() {
     let undo = opt.apply(&ctx).expect("apply should succeed");
 
     // Verify the value was overwritten
-    let written = read_sz(HKEY_CURRENT_USER, GPU_PREF_TEST_ROOT, FAKE_EXE)
+    let written = read_sz(HKEY_CURRENT_USER, GPU_PREF_TEST_ROOT, EXE_REVERT_EXISTING)
         .expect("read_sz should succeed");
     assert_eq!(written, Some("GpuPreference=2;".to_string()));
 
     // Verify undo blob captured the old value
     let values = undo.get("values").and_then(|v| v.as_object())
         .expect("undo blob should have values object");
-    let old_value = values.get(FAKE_EXE).expect("undo should contain the exe key");
+    let old_value = values.get(EXE_REVERT_EXISTING).expect("undo should contain the exe key");
     assert_eq!(old_value.as_str(), Some(existing_value), "old value should be captured");
 
     // Revert
     opt.revert(&undo).expect("revert should succeed");
 
     // Original value should be restored
-    let after_revert = read_sz(HKEY_CURRENT_USER, GPU_PREF_TEST_ROOT, FAKE_EXE)
+    let after_revert = read_sz(HKEY_CURRENT_USER, GPU_PREF_TEST_ROOT, EXE_REVERT_EXISTING)
         .expect("read_sz should succeed");
     assert_eq!(after_revert, Some(existing_value.to_string()), "original value should be restored");
 }
