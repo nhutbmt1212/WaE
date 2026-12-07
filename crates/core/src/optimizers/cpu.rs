@@ -1,7 +1,7 @@
 use crate::blacklist::is_protected;
 use crate::optimizer::{ApplyCtx, Optimizer};
 use crate::process::exe_basename;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use windows::Win32::Foundation::{CloseHandle, GetLastError};
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
@@ -109,12 +109,14 @@ impl Optimizer for PriorityOptimizer {
     }
 
     fn revert(&self, undo: &Value) -> Result<()> {
-        let entries = undo.get("entries").and_then(|e| e.as_array());
-        if entries.is_none() {
-            return Ok(());
-        }
+        // Validate undo structure: must be an object with "entries" array
+        let entries = undo
+            .as_object()
+            .and_then(|o| o.get("entries"))
+            .and_then(|e| e.as_array())
+            .context("undo blob must be an object with 'entries' array")?;
 
-        for entry in entries.unwrap() {
+        for entry in entries {
             let pid = entry.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let old_priority = entry.get("old_priority").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
 
@@ -209,12 +211,14 @@ impl Optimizer for EcoQosOptimizer {
     }
 
     fn revert(&self, undo: &Value) -> Result<()> {
-        let entries = undo.get("entries").and_then(|e| e.as_array());
-        if entries.is_none() {
-            return Ok(());
-        }
+        // Validate undo structure: must be an object with "entries" array
+        let entries = undo
+            .as_object()
+            .and_then(|o| o.get("entries"))
+            .and_then(|e| e.as_array())
+            .context("undo blob must be an object with 'entries' array")?;
 
-        for entry in entries.unwrap() {
+        for entry in entries {
             let pid = entry.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let had_override = entry.get("had_override").and_then(|v| v.as_bool()).unwrap_or(false);
 

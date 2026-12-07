@@ -1,0 +1,13 @@
+# GameBoost demo profile targeting notepad.exe
+# Usage:
+#   1. Open notepad.exe manually
+#   2. Run: cargo run -p gameboostctl -- apply --config examples/demo-profile.toml --game demo
+#   3. Verify priority in Task Manager (should be "High")
+#   4. Run: cargo run -p gameboostctl -- revert
+#   5. Verify priority returns to "Normal"
+
+games = [
+    { name = "demo", exes = ["notepad.exe"], enabled_tiers = ["cpu_priority"], tier_settings = { cpu_priority = { level = "high" } } }
+]
+
+settings = { background_processes = [], suspended_processes = [], stopped_services = [] }
