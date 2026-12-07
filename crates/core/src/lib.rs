@@ -3,3 +3,4 @@
 //! Modules are added incrementally as tasks land.
 
 pub mod config;
+pub mod blacklist;
