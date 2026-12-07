@@ -1,7 +1,7 @@
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
 /// Returns PIDs of processes matching any of the given executable names/paths.
-/// Matching is case-insensitive and matches against both full path and basename.
+/// Matching is case-insensitive and matches against both full path (exact) and basename.
 pub fn find_game_pids(exes: &[String]) -> Vec<u32> {
     let mut system = System::new_all();
     system.refresh_processes(ProcessesToUpdate::All);
@@ -9,7 +9,7 @@ pub fn find_game_pids(exes: &[String]) -> Vec<u32> {
     // Normalize target exes to lowercase for case-insensitive comparison
     let targets: Vec<String> = exes
         .iter()
-        .map(|e| e.to_ascii_lowercase())
+        .map(|e| e.to_lowercase())
         .collect();
 
     let mut result = Vec::new();
@@ -17,28 +17,22 @@ pub fn find_game_pids(exes: &[String]) -> Vec<u32> {
     for (pid, process) in system.processes() {
         // Check exe path
         if let Some(exe_path) = process.exe() {
-            let exe_str = exe_path.to_string_lossy().to_ascii_lowercase();
+            let exe_str = exe_path.to_string_lossy().to_lowercase();
 
-            // Check full path match
-            if targets.iter().any(|t| exe_str.contains(t)) {
+            // Check full path match (exact)
+            if targets.iter().any(|t| t == &exe_str) {
                 result.push(pid.as_u32());
                 continue;
             }
 
             // Check basename match
             if let Some(basename) = exe_path.file_name() {
-                let basename_str = basename.to_string_lossy().to_ascii_lowercase();
+                let basename_str = basename.to_string_lossy().to_lowercase();
                 if targets.iter().any(|t| t == &basename_str) {
                     result.push(pid.as_u32());
                     continue;
                 }
             }
-        }
-
-        // Also check process name as fallback
-        let name = process.name().to_string_lossy().to_ascii_lowercase();
-        if targets.iter().any(|t| t == &name) {
-            result.push(pid.as_u32());
         }
     }
 
