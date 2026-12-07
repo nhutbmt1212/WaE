@@ -5,3 +5,5 @@
 pub mod config;
 pub mod blacklist;
 pub mod process;
+pub mod optimizer;
+pub mod reg;
