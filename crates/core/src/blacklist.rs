@@ -31,12 +31,12 @@ pub fn protected_names() -> &'static [&'static str] {
 /// Matching is case-insensitive and uses basename only for paths.
 pub fn is_protected(exe_name: &str) -> bool {
     let basename = Path::new(exe_name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(exe_name)
-        .to_ascii_lowercase();
+        .components()
+        .next_back()
+        .and_then(|c| c.as_os_str().to_str())
+        .unwrap_or(exe_name);
 
     protected_names()
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(&basename))
+        .any(|name| name.eq_ignore_ascii_case(basename))
 }

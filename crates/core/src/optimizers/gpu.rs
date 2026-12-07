@@ -199,11 +199,6 @@ impl Optimizer for NvidiaOptimizer {
             .and_then(|v| v.as_str())
             .context("undo blob missing smi_path")?;
 
-        let _locked_max = undo
-            .get("locked_max")
-            .and_then(|v| v.as_u64())
-            .context("undo blob missing locked_max")?;
-
         // Reset GPU clocks to default
         self.run_smi(&["-rgc"])
             .context("Failed to reset GPU clocks")?;

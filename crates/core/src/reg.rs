@@ -4,7 +4,7 @@ use std::os::windows::ffi::OsStrExt;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
     RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
-    RegOpenKeyExW, RegSetValueExW, HKEY, KEY_ALL_ACCESS, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY,
+    RegOpenKeyExW, RegSetValueExW, HKEY, KEY_ALL_ACCESS, KEY_SET_VALUE, KEY_WOW64_64KEY,
     REG_CREATE_KEY_DISPOSITION, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
     REG_SZ, REG_VALUE_TYPE, RRF_RT_ANY,
 };
@@ -37,29 +37,6 @@ fn open_or_create_key(hkey: HKEY, path: &str) -> Result<HKEY> {
     Ok(subkey)
 }
 
-#[allow(dead_code)]
-fn open_key_readonly(hkey: HKEY, path: &str) -> Result<Option<HKEY>> {
-    let path_wide = to_wide(path);
-    let mut subkey = HKEY::default();
-
-    let result: WIN32_ERROR = unsafe {
-        RegOpenKeyExW(
-            hkey,
-            windows::core::PCWSTR(path_wide.as_ptr()),
-            0,
-            KEY_READ | KEY_WOW64_64KEY,
-            &mut subkey,
-        )
-    };
-
-    if result.0 == 0 {
-        Ok(Some(subkey))
-    } else if result.0 == ERROR_FILE_NOT_FOUND.0 {
-        Ok(None)
-    } else {
-        anyhow::bail!("RegOpenKeyExW failed with error code: {}", result.0);
-    }
-}
 
 /// Reads the registry value type and size (first RegGetValueW call).
 /// Returns (value_type, data_size) or None if value/key not found.
