@@ -1,0 +1,13 @@
+[package]
+name = "gameboostctl"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "gameboostctl"
+path = "src/main.rs"
+
+[dependencies]
+gameboost-core = { path = "../core" }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"

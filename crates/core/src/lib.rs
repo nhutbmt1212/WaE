@@ -1,0 +1,5 @@
+//! GameBoost core library — system optimization primitives for Windows 11.
+//!
+//! Modules are added incrementally as tasks land.
+
+pub mod config;
