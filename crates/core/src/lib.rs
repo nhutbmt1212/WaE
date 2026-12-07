@@ -7,3 +7,4 @@ pub mod blacklist;
 pub mod process;
 pub mod optimizer;
 pub mod reg;
+pub mod optimizers;
