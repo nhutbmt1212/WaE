@@ -66,7 +66,7 @@ fn string_to_guid(s: &str) -> Result<GUID> {
 }
 
 /// Check if Ultimate Performance power scheme exists
-fn ultimate_performance_exists() -> bool {
+pub fn ultimate_performance_exists() -> bool {
     // Enumerate all power schemes and check if Ultimate Performance GUID is present
     let mut index = 0u32;
     loop {

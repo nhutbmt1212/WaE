@@ -1,6 +1,6 @@
 use gameboost_core::config::{GameProfile, Settings};
 use gameboost_core::optimizer::{ApplyCtx, Optimizer};
-use gameboost_core::optimizers::system::{PowerPlanOptimizer, RegistryTweakOptimizer, TimerResolutionOptimizer};
+use gameboost_core::optimizers::system::{PowerPlanOptimizer, RegistryTweakOptimizer, TimerResolutionOptimizer, ultimate_performance_exists};
 use gameboost_core::reg::read_dword;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -60,11 +60,10 @@ fn registry_tweaks_is_supported_returns_true() {
 }
 
 #[test]
+#[ignore = "requires elevation (HKLM mutation)"]
 fn registry_tweaks_apply_revert_elevated() {
-    if !is_elevated() {
-        eprintln!("SKIPPED: Test requires elevation (run as administrator)");
-        return;
-    }
+    // This test requires elevation to mutate HKLM
+    assert!(is_elevated(), "Test must run elevated (run as administrator)");
 
     let profile = make_test_profile();
     let settings = Settings::default();
@@ -109,11 +108,10 @@ fn registry_tweaks_apply_revert_elevated() {
 }
 
 #[test]
+#[ignore = "requires elevation (HKLM mutation)"]
 fn registry_tweaks_revert_with_null_undo_restores_deletion() {
-    if !is_elevated() {
-        eprintln!("SKIPPED: Test requires elevation (run as administrator)");
-        return;
-    }
+    // This test requires elevation to mutate HKLM
+    assert!(is_elevated(), "Test must run elevated (run as administrator)");
 
     let profile = make_test_profile();
     let settings = Settings::default();
@@ -154,18 +152,15 @@ fn registry_tweaks_unelevated_asserts_is_supported_gate() {
 #[test]
 fn power_plan_is_supported_returns_true_if_ultimate_exists() {
     let optimizer = PowerPlanOptimizer;
-    // We can't easily test is_supported without the full implementation
-    // This test will be meaningful after implementation
-    // For now, just verify the struct exists and implements the trait
-    assert!(optimizer.is_supported() || !optimizer.is_supported()); // Always true, placeholder
+    // is_supported() should exactly match the scheme enumeration check
+    assert_eq!(optimizer.is_supported(), ultimate_performance_exists());
 }
 
 #[test]
+#[ignore = "requires elevation (Power scheme mutation)"]
 fn power_plan_apply_revert_elevated() {
-    if !is_elevated() {
-        eprintln!("SKIPPED: Test requires elevation (run as administrator)");
-        return;
-    }
+    // This test requires elevation to mutate active power scheme
+    assert!(is_elevated(), "Test must run elevated (run as administrator)");
 
     let profile = make_test_profile();
     let settings = Settings::default();
@@ -174,8 +169,7 @@ fn power_plan_apply_revert_elevated() {
 
     // Check if Ultimate Performance scheme exists
     if !optimizer.is_supported() {
-        eprintln!("SKIPPED: Ultimate Performance power plan not available on this system");
-        return;
+        panic!("Ultimate Performance power plan not available on this system");
     }
 
     // Get original active scheme
@@ -243,7 +237,7 @@ fn timer_resolution_apply_revert_idempotent() {
 
     // Second apply + revert (idempotency test)
     let undo2 = optimizer.apply(&ctx).expect("second apply should succeed");
-    assert!(undo1.get("old_resolution").is_some(), "second undo should have old_resolution");
+    assert!(undo2.get("old_resolution").is_some(), "second undo should have old_resolution");
     optimizer.revert(&undo2).expect("second revert should succeed");
 
     // After final revert, the timer resolution request should be released
