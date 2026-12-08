@@ -45,23 +45,26 @@ fn main() {
             let icon = tauri::image::Image::from_app_icon_resource(32)?;
 
             // Shared killswitch handler (used by tray menu and global hotkey)
+            // Runs on a background thread to avoid blocking the UI thread on blocking named-pipe I/O.
             let trigger_killswitch = || {
-                use gameboost_daemon::ipc::send_command;
-                match send_command("killswitch") {
-                    Ok(response) => {
-                        if let Some(ok) = response.get("ok").and_then(|v| v.as_bool()) {
-                            if ok {
-                                eprintln!("[Kill-switch] triggered successfully via IPC");
-                            } else {
-                                let err = response.get("error").and_then(|v| v.as_str()).unwrap_or("unknown");
-                                eprintln!("[Kill-switch] failed: {}", err);
+                std::thread::spawn(move || {
+                    use gameboost_daemon::ipc::send_command;
+                    match send_command("killswitch") {
+                        Ok(response) => {
+                            if let Some(ok) = response.get("ok").and_then(|v| v.as_bool()) {
+                                if ok {
+                                    eprintln!("[Kill-switch] triggered successfully via IPC");
+                                } else {
+                                    let err = response.get("error").and_then(|v| v.as_str()).unwrap_or("unknown");
+                                    eprintln!("[Kill-switch] failed: {}", err);
+                                }
                             }
                         }
+                        Err(e) => {
+                            eprintln!("[Kill-switch] error (daemon not running?): {}", e);
+                        }
                     }
-                    Err(e) => {
-                        eprintln!("[Kill-switch] error (daemon not running?): {}", e);
-                    }
-                }
+                });
             };
 
             // Build tray icon
