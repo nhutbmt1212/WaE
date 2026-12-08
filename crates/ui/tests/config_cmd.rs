@@ -300,3 +300,27 @@ fn list_tiers_supported_field_is_bool() {
         assert!(json.get("id").unwrap().is_string());
     }
 }
+
+#[test]
+fn get_config_dto_missing_file_returns_default_not_error() {
+    // A config file that does not exist must NOT be an error: the UI must render
+    // an empty list and add_game must create the file on first write.
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("nonexistent.toml");
+    let path_str = missing.to_str().unwrap();
+
+    let cfg = get_config_dto(path_str).expect("missing file must return default config");
+    assert!(cfg.games.is_empty());
+
+    // add flow on top of the default must create the file
+    let mut cfg = get_config_dto(path_str).unwrap();
+    let name = add_game_in_config(&mut cfg, r"C:\Games\MyGame.exe").unwrap();
+    assert_eq!(name, "mygame");
+    save_config_dto(path_str, cfg).expect("first save must create the file");
+    assert!(missing.exists());
+
+    // and re-reading gives the persisted game back
+    let cfg2 = get_config_dto(path_str).unwrap();
+    assert_eq!(cfg2.games.len(), 1);
+    assert_eq!(cfg2.games[0].name, "mygame");
+}

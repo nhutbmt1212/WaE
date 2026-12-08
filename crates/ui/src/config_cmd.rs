@@ -37,8 +37,14 @@ fn valid_tier_ids() -> BTreeSet<String> {
 }
 
 /// Load config from path, returning ConfigDto (== Config).
+/// A missing file is NOT an error: returns Config::default() so the UI renders
+/// and add_game/save create the file on first write (plan: create default config
+/// on first use).
 pub fn get_config_dto(path: &str) -> Result<ConfigDto, String> {
     let path = Path::new(path);
+    if !path.exists() {
+        return Ok(Config::default());
+    }
     Config::load(path).map_err(|e| e.to_string())
 }
 

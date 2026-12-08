@@ -395,6 +395,10 @@
 
     async function handleAddGame() {
         try {
+            if (!window.__TAURI__ || !window.__TAURI__.dialog || !window.__TAURI__.dialog.open) {
+                showError('Không mở được hộp thoại chọn file (dialog API chưa sẵn sàng). Thử khởi động lại app.');
+                return;
+            }
             // Use tauri-plugin-dialog to open file picker
             const filePath = await window.__TAURI__.dialog.open({
                 title: 'Chọn file thực thi game (.exe)',
