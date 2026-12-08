@@ -495,9 +495,11 @@ where
     loop {
         // Check shutdown flag
         if shutdown() {
-            // Cancel any pending I/O and return
+            // Cancel any pending I/O and reap completion before returning
             if read_pending {
                 unsafe { CancelIoEx(pipe_handle, Some(&overlapped)) }.ok();
+                let mut bytes = 0u32;
+                unsafe { GetOverlappedResult(pipe_handle, &overlapped, &mut bytes, true) }.ok();
             }
             return Ok(None);
         }
@@ -668,8 +670,10 @@ fn write_json_line_with_timeout(pipe_handle: HANDLE, value: &Value) -> Result<()
                         continue;
                     }
                     WAIT_TIMEOUT => {
-                        // Cancel pending I/O on timeout
+                        // Cancel pending I/O on timeout and reap completion
                         unsafe { CancelIoEx(pipe_handle, Some(&overlapped)) }.ok();
+                        let mut bytes = 0u32;
+                        unsafe { GetOverlappedResult(pipe_handle, &overlapped, &mut bytes, true) }.ok();
                         return Err(anyhow::anyhow!("write timeout after {}ms", IPC_TIMEOUT_MS));
                     }
                     _ => return Err(anyhow::anyhow!("WaitForSingleObject failed")),
@@ -739,8 +743,10 @@ fn read_json_line_with_timeout(pipe_handle: HANDLE) -> Result<Option<Value>> {
                         bytes_read = actual_read;
                     }
                     WAIT_TIMEOUT => {
-                        // Cancel pending I/O on timeout
+                        // Cancel pending I/O on timeout and reap completion
                         unsafe { CancelIoEx(pipe_handle, Some(&overlapped)) }.ok();
+                        let mut bytes = 0u32;
+                        unsafe { GetOverlappedResult(pipe_handle, &overlapped, &mut bytes, true) }.ok();
                         return Err(anyhow::anyhow!("read timeout after {}ms", IPC_TIMEOUT_MS));
                     }
                     _ => return Err(anyhow::anyhow!("WaitForSingleObject failed")),
