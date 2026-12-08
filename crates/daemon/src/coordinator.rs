@@ -3,8 +3,10 @@ use gameboost_core::session::Session;
 use gameboost_core::process::find_game_pids_in;
 use std::fs;
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::process::{Child, Command};
+use std::time::{Instant, SystemTime};
 use sysinfo::System;
+use anyhow::Context;
 
 /// Outcome of a single poll iteration.
 #[derive(Debug, PartialEq, Eq)]
@@ -27,6 +29,10 @@ pub struct Coordinator {
     config_mtime: Option<SystemTime>,
     session: Option<Session>,
     current_profile: Option<String>,
+    /// Watchdog child process handle
+    watchdog_child: Option<Child>,
+    /// Last time we successfully spawned a watchdog (for respawn throttling)
+    last_watchdog_spawn: Option<Instant>,
 }
 
 impl Coordinator {
@@ -42,6 +48,8 @@ impl Coordinator {
             config_mtime,
             session: None,
             current_profile: None,
+            watchdog_child: None,
+            last_watchdog_spawn: None,
         }
     }
 
@@ -204,12 +212,78 @@ impl Coordinator {
         self.session = Some(session);
         self.current_profile = Some(profile_name.clone());
 
+        // Spawn watchdog after successful session start
+        self.spawn_watchdog()?;
+
         Ok(PollOutcome::Started(profile_name))
+    }
+
+    /// Spawn the watchdog child process.
+    /// Returns Ok if spawned or already running; Err only on unexpected spawn failure.
+    fn spawn_watchdog(&mut self) -> anyhow::Result<()> {
+        // Check if we already have a live watchdog child
+        if let Some(child) = &mut self.watchdog_child {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    // Child has exited - we'll respawn below
+                    self.watchdog_child = None;
+                }
+                Ok(None) => {
+                    // Child is still running - nothing to do
+                    return Ok(());
+                }
+                Err(_) => {
+                    // Error checking status - treat as dead and respawn
+                    self.watchdog_child = None;
+                }
+            }
+        }
+
+        // Throttle respawns: at most once per 30 seconds
+        if let Some(last_spawn) = self.last_watchdog_spawn {
+            if last_spawn.elapsed() < std::time::Duration::from_secs(30) {
+                // Too soon since last spawn - don't respawn yet
+                return Ok(());
+            }
+        }
+
+        // Get current executable path
+        let current_exe = std::env::current_exe()
+            .context("failed to get current executable path")?;
+
+        // Spawn watchdog as child process
+        let child = Command::new(current_exe)
+            .arg("watchdog")
+            .arg("--session")
+            .arg(&self.session_path)
+            .arg("--parent")
+            .arg(std::process::id().to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("failed to spawn watchdog process")?;
+
+        self.watchdog_child = Some(child);
+        self.last_watchdog_spawn = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Kill the watchdog child process if running.
+    fn kill_watchdog(&mut self) {
+        if let Some(mut child) = self.watchdog_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     /// Enforce the current session (re-apply pid-based tiers).
     /// Write-ahead: writes session file first, then updates in-memory state.
+    /// Also ensures watchdog is alive (respawns if dead, throttled to once per 30s).
     fn enforce_session(&mut self, system: &System) -> anyhow::Result<PollOutcome> {
+        // Ensure watchdog is alive (respawn if needed)
+        self.spawn_watchdog()?;
+
         // Get the profile first (immutable borrow of self)
         let profile_name = self.current_profile.as_ref().unwrap().clone();
         let profile = self
@@ -248,18 +322,23 @@ impl Coordinator {
     }
 
     /// Revert the current session and clean up.
-    /// Write-ahead: deletes session file first, then updates in-memory state.
+    /// Write-ahead: deletes session file first, then kills watchdog, then updates in-memory state.
+    /// Per Ruling 4: session file must be deleted BEFORE killing the watchdog child,
+    /// so the watchdog never reverts a cleanly-reverted session.
     /// If file deletion fails, logs error and returns Err WITHOUT clearing memory
     /// (so the next poll retries the revert; revert_all is idempotent).
     fn revert_session(&mut self) -> anyhow::Result<PollOutcome> {
         let session = self.session.as_mut().unwrap();
         let failures = session.revert_all();
 
-        // Write-ahead: delete file first
+        // Write-ahead: delete file FIRST (Ruling 4)
         if let Err(e) = fs::remove_file(&self.session_path) {
             eprintln!("warning: failed to delete session file: {}", e);
             return Err(e.into());
         }
+
+        // THEN kill the watchdog child (after file deletion)
+        self.kill_watchdog();
 
         // Only clear memory after successful file deletion
         self.session = None;

@@ -1,12 +1,14 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 mod coordinator;
+mod watchdog;
 mod watcher;
 
 use coordinator::Coordinator;
+use watchdog::run_watchdog;
 use watcher::run_poll_loop;
 
 #[derive(Parser, Debug)]
@@ -23,11 +25,34 @@ struct Args {
     /// Poll interval in seconds (minimum 1)
     #[arg(long, default_value = "1")]
     interval: u64,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Watchdog process: waits for parent daemon to die and reverts session
+    Watchdog {
+        /// Path to session file
+        #[arg(long)]
+        session: PathBuf,
+
+        /// Parent process PID to watch
+        #[arg(long)]
+        parent: u32,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
+    // Handle watchdog subcommand
+    if let Some(Command::Watchdog { session, parent }) = args.command {
+        return run_watchdog(&session, parent);
+    }
+
+    // Main daemon mode
     let config_path = args.config;
     let session_path = args.session;
     // Clamp interval to minimum 1 second to avoid busy loop
