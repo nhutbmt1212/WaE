@@ -6,6 +6,7 @@ use tauri::{
 };
 
 mod config_cmd;
+mod daemon_cmd;
 
 static KILL_SWITCH_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -18,6 +19,11 @@ fn main() {
             config_cmd::add_game,
             config_cmd::remove_game,
             config_cmd::set_game_tiers,
+            daemon_cmd::daemon_status,
+            daemon_cmd::killswitch,
+            daemon_cmd::start_daemon,
+            daemon_cmd::autostart_set,
+            daemon_cmd::get_default_config_path,
         ])
         .setup(|app| {
             let handle = app.handle();
