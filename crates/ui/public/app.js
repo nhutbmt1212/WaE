@@ -259,7 +259,7 @@
             els.btnStartDaemon.disabled = true;
             els.btnStartDaemon.textContent = 'Đang khởi động...';
             const configPath = await invoke('get_default_config_path');
-            await invoke('start_daemon', { config_path: configPath });
+            await invoke('start_daemon', { configPath: configPath });
             // Poll will update UI shortly
         } catch (error) {
             alert(`Không thể khởi động daemon: ${error}`);
@@ -470,7 +470,7 @@
         if (!exePath) return;
         try {
             const configPath = await invoke('get_default_config_path');
-            await invoke('add_game', { path: configPath, exe_path: exePath });
+            await invoke('add_game', { path: configPath, exePath: exePath });
             closeProcessPicker();
             await refreshGamesList();
         } catch (error) {
@@ -488,7 +488,7 @@
             if (!filePath) return; // User cancelled
 
             const configPath = await invoke('get_default_config_path');
-            await invoke('add_game', { path: configPath, exe_path: filePath });
+            await invoke('add_game', { path: configPath, exePath: filePath });
             await refreshGamesList();
         } catch (error) {
             const msg = String(error);
@@ -618,7 +618,7 @@
                 path: configPath,
                 name: state.editingGameName,
                 tiers: tiers,
-                reserved_cores: reservedCores
+                reservedCores: reservedCores
             });
 
             els.gameTierModal.close();
