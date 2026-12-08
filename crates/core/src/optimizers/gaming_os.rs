@@ -16,6 +16,19 @@ const MMCSS_GPU_PRIORITY: &str = "GPU Priority";
 const MMCSS_PRIORITY: &str = "Priority";
 const MMCSS_SFIO_PRIORITY: &str = "SFIO Priority";
 
+/// Registry path for Power Throttling (HKLM - elevation required)
+const POWER_THROTTLING_PATH: &str = r"SYSTEM\CurrentControlSet\Control\Power";
+const POWER_THROTTLING_VALUE: &str = "PowerThrottlingOff";
+
+/// Registry path for Game Mode (HKCU - unelevated)
+const GAMEMODE_PATH: &str = r"Software\Microsoft\GameBar";
+const GAMEMODE_VALUE_ALLOW: &str = "AllowAutoGameMode";
+const GAMEMODE_VALUE_AUTO: &str = "AutoGameModeEnabled";
+
+/// Registry path for Notifications (HKCU - unelevated)
+const NOTIFICATIONS_PATH: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings";
+const NOTIFICATIONS_VALUE: &str = "NOC_GLOBAL_SETTING_TOASTS_ENABLED";
+
 /// Optimizer for GameDVR (HKCU - unelevated)
 ///
 /// Disables GameDVR by setting:
@@ -229,6 +242,285 @@ impl Optimizer for MMCSSOptimizer {
             } else if let Some(v) = old_value.as_str() {
                 // String value (SFIO Priority) - restore
                 write_sz(HKEY_LOCAL_MACHINE, path, name, v)
+                    .with_context(|| format!("Failed to restore {}\\{}", path, name))?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Optimizer for Power Throttling (HKLM - elevation required)
+///
+/// Disables power throttling by setting:
+/// HKLM\SYSTEM\CurrentControlSet\Control\Power\PowerThrottlingOff = 1
+///
+/// Path can be overridden for testing via `with_path()`.
+pub struct PowerThrottlingOptimizer {
+    path: &'static str,
+}
+
+impl PowerThrottlingOptimizer {
+    /// Create with production default path
+    pub fn new() -> Self {
+        Self { path: POWER_THROTTLING_PATH }
+    }
+
+    /// Create with custom path (for testing)
+    pub fn with_path(path: &'static str) -> Self {
+        Self { path }
+    }
+}
+
+impl Default for PowerThrottlingOptimizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Optimizer for PowerThrottlingOptimizer {
+    fn id(&self) -> &'static str {
+        "sys_power_throttling"
+    }
+
+    fn is_supported(&self) -> bool {
+        true // HKLM operations are supported in principle; apply will fail if not elevated
+    }
+
+    fn apply(&self, _ctx: &ApplyCtx) -> Result<Value> {
+        let mut values = serde_json::Map::new();
+
+        let path = self.path;
+
+        // PowerThrottlingOff = 1 (DWORD)
+        let old = read_dword(HKEY_LOCAL_MACHINE, path, POWER_THROTTLING_VALUE)
+            .with_context(|| format!("Failed to read {}\\{}", path, POWER_THROTTLING_VALUE))?;
+        let key = format!("{}::{}", path, POWER_THROTTLING_VALUE);
+        match old {
+            Some(v) => values.insert(key, json!(v)),
+            None => values.insert(key, Value::Null),
+        };
+        write_dword(HKEY_LOCAL_MACHINE, path, POWER_THROTTLING_VALUE, 1)
+            .with_context(|| format!("Failed to write {}\\{}", path, POWER_THROTTLING_VALUE))?;
+
+        Ok(json!({ "values": values }))
+    }
+
+    fn revert(&self, undo: &Value) -> Result<()> {
+        let values = undo
+            .get("values")
+            .and_then(|v| v.as_object())
+            .context("undo blob missing values object")?;
+
+        for (key, old_value) in values {
+            // Parse "path::name" format
+            let parts: Vec<&str> = key.splitn(2, "::").collect();
+            if parts.len() != 2 {
+                bail!("Invalid key format in undo blob: {}", key);
+            }
+            let path = parts[0];
+            let name = parts[1];
+
+            if old_value.is_null() {
+                // Value was absent before - delete it
+                delete_value(HKEY_LOCAL_MACHINE, path, name)
+                    .with_context(|| format!("Failed to delete {}\\{}", path, name))?;
+            } else if let Some(v) = old_value.as_u64() {
+                // DWORD value - restore
+                write_dword(HKEY_LOCAL_MACHINE, path, name, v as u32)
+                    .with_context(|| format!("Failed to restore {}\\{}", path, name))?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Optimizer for Game Mode (HKCU - unelevated)
+///
+/// Enables Game Mode by setting:
+/// - HKCU\Software\Microsoft\GameBar\AllowAutoGameMode = 1
+/// - HKCU\Software\Microsoft\GameBar\AutoGameModeEnabled = 1
+///
+/// Paths can be overridden for testing via `with_paths()`.
+pub struct GameModeOptimizer {
+    path: &'static str,
+    value_allow: &'static str,
+    value_auto: &'static str,
+}
+
+impl GameModeOptimizer {
+    /// Create with production default paths
+    pub fn new() -> Self {
+        Self {
+            path: GAMEMODE_PATH,
+            value_allow: GAMEMODE_VALUE_ALLOW,
+            value_auto: GAMEMODE_VALUE_AUTO,
+        }
+    }
+
+    /// Create with custom paths (for testing)
+    pub fn with_paths(path: &'static str, value_allow: &'static str, value_auto: &'static str) -> Self {
+        Self { path, value_allow, value_auto }
+    }
+}
+
+impl Default for GameModeOptimizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Optimizer for GameModeOptimizer {
+    fn id(&self) -> &'static str {
+        "sys_gamemode"
+    }
+
+    fn is_supported(&self) -> bool {
+        true // HKCU operations don't require elevation
+    }
+
+    fn apply(&self, _ctx: &ApplyCtx) -> Result<Value> {
+        let mut values = serde_json::Map::new();
+
+        // AllowAutoGameMode = 1 (DWORD)
+        let old_allow = read_dword(HKEY_CURRENT_USER, self.path, self.value_allow)
+            .with_context(|| format!("Failed to read {}\\{}", self.path, self.value_allow))?;
+        let key_allow = format!("{}::{}", self.path, self.value_allow);
+        match old_allow {
+            Some(v) => values.insert(key_allow, json!(v)),
+            None => values.insert(key_allow, Value::Null),
+        };
+        write_dword(HKEY_CURRENT_USER, self.path, self.value_allow, 1)
+            .with_context(|| format!("Failed to write {}\\{}", self.path, self.value_allow))?;
+
+        // AutoGameModeEnabled = 1 (DWORD)
+        let old_auto = read_dword(HKEY_CURRENT_USER, self.path, self.value_auto)
+            .with_context(|| format!("Failed to read {}\\{}", self.path, self.value_auto))?;
+        let key_auto = format!("{}::{}", self.path, self.value_auto);
+        match old_auto {
+            Some(v) => values.insert(key_auto, json!(v)),
+            None => values.insert(key_auto, Value::Null),
+        };
+        write_dword(HKEY_CURRENT_USER, self.path, self.value_auto, 1)
+            .with_context(|| format!("Failed to write {}\\{}", self.path, self.value_auto))?;
+
+        Ok(json!({ "values": values }))
+    }
+
+    fn revert(&self, undo: &Value) -> Result<()> {
+        let values = undo
+            .get("values")
+            .and_then(|v| v.as_object())
+            .context("undo blob missing values object")?;
+
+        for (key, old_value) in values {
+            // Parse "path::name" format
+            let parts: Vec<&str> = key.splitn(2, "::").collect();
+            if parts.len() != 2 {
+                bail!("Invalid key format in undo blob: {}", key);
+            }
+            let path = parts[0];
+            let name = parts[1];
+
+            if old_value.is_null() {
+                // Value was absent before, delete it
+                delete_value(HKEY_CURRENT_USER, path, name)
+                    .with_context(|| format!("Failed to delete {}\\{}", path, name))?;
+            } else if let Some(v) = old_value.as_u64() {
+                // Restore old value
+                write_dword(HKEY_CURRENT_USER, path, name, v as u32)
+                    .with_context(|| format!("Failed to restore {}\\{}", path, name))?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Optimizer for Notifications (HKCU - unelevated)
+///
+/// Disables toast notifications by setting:
+/// HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings\NOC_GLOBAL_SETTING_TOASTS_ENABLED = 0
+///
+/// Path can be overridden for testing via `with_path()`.
+pub struct NotificationsOptimizer {
+    path: &'static str,
+    value: &'static str,
+}
+
+impl NotificationsOptimizer {
+    /// Create with production default path
+    pub fn new() -> Self {
+        Self {
+            path: NOTIFICATIONS_PATH,
+            value: NOTIFICATIONS_VALUE,
+        }
+    }
+
+    /// Create with custom path (for testing)
+    pub fn with_path(path: &'static str, value: &'static str) -> Self {
+        Self { path, value }
+    }
+}
+
+impl Default for NotificationsOptimizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Optimizer for NotificationsOptimizer {
+    fn id(&self) -> &'static str {
+        "sys_notifications"
+    }
+
+    fn is_supported(&self) -> bool {
+        true // HKCU operations don't require elevation
+    }
+
+    fn apply(&self, _ctx: &ApplyCtx) -> Result<Value> {
+        let mut values = serde_json::Map::new();
+
+        let path = self.path;
+        let value = self.value;
+
+        // NOC_GLOBAL_SETTING_TOASTS_ENABLED = 0 (DWORD)
+        let old = read_dword(HKEY_CURRENT_USER, path, value)
+            .with_context(|| format!("Failed to read {}\\{}", path, value))?;
+        let key = format!("{}::{}", path, value);
+        match old {
+            Some(v) => values.insert(key, json!(v)),
+            None => values.insert(key, Value::Null),
+        };
+        write_dword(HKEY_CURRENT_USER, path, value, 0)
+            .with_context(|| format!("Failed to write {}\\{}", path, value))?;
+
+        Ok(json!({ "values": values }))
+    }
+
+    fn revert(&self, undo: &Value) -> Result<()> {
+        let values = undo
+            .get("values")
+            .and_then(|v| v.as_object())
+            .context("undo blob missing values object")?;
+
+        for (key, old_value) in values {
+            // Parse "path::name" format
+            let parts: Vec<&str> = key.splitn(2, "::").collect();
+            if parts.len() != 2 {
+                bail!("Invalid key format in undo blob: {}", key);
+            }
+            let path = parts[0];
+            let name = parts[1];
+
+            if old_value.is_null() {
+                // Value was absent before, delete it
+                delete_value(HKEY_CURRENT_USER, path, name)
+                    .with_context(|| format!("Failed to delete {}\\{}", path, name))?;
+            } else if let Some(v) = old_value.as_u64() {
+                // Restore old value
+                write_dword(HKEY_CURRENT_USER, path, name, v as u32)
                     .with_context(|| format!("Failed to restore {}\\{}", path, name))?;
             }
         }

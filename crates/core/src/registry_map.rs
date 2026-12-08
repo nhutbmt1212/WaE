@@ -5,18 +5,18 @@ use crate::optimizers::gpu::{GpuPreferenceOptimizer, NvidiaOptimizer};
 use crate::optimizers::ram::WorkingSetTrimmer;
 use crate::optimizers::ram_deep::{MemCompressOptimizer, StandbyListOptimizer};
 use crate::optimizers::system::{PowerPlanOptimizer, RegistryTweakOptimizer, TimerResolutionOptimizer};
-use crate::optimizers::gaming_os::{GameDVROptimizer, MMCSSOptimizer};
+use crate::optimizers::gaming_os::{GameDVROptimizer, MMCSSOptimizer, PowerThrottlingOptimizer, GameModeOptimizer, NotificationsOptimizer};
 use crate::optimizers::services::ServicesOptimizer;
 use crate::optimizers::suspend::SuspendBgOptimizer;
 use crate::optimizers::parking::CoreParkingOptimizer;
 
 /// Returns all available optimizers in the canonical order: cpu → gpu → ram → system.
 ///
-/// Order (18 total):
+/// Order (21 total):
 /// CPU (6): cpu_priority, cpu_ecoqos, cpu_affinity, cpu_core_parking, cpu_priority_bg, cpu_ecoqos_bg
 /// GPU (2): gpu_preference, nvidia_lock_clocks
 /// RAM (4): ram_trim, ram_standby, ram_memcompress
-/// System (6): power_plan, timer_resolution, registry_tweaks, sys_gamedvr, sys_mmcss, sys_services, sys_suspend_bg
+/// System (9): power_plan, timer_resolution, registry_tweaks, sys_gamedvr, sys_mmcss, sys_power_throttling, sys_gamemode, sys_notifications, sys_services, sys_suspend_bg
 pub fn all_optimizers() -> Vec<Box<dyn Optimizer>> {
     vec![
         // CPU optimizers
@@ -39,6 +39,9 @@ pub fn all_optimizers() -> Vec<Box<dyn Optimizer>> {
         Box::new(RegistryTweakOptimizer),           // registry_tweaks
         Box::new(GameDVROptimizer::new()),          // sys_gamedvr
         Box::new(MMCSSOptimizer::new()),            // sys_mmcss
+        Box::new(PowerThrottlingOptimizer::new()),  // sys_power_throttling
+        Box::new(GameModeOptimizer::new()),         // sys_gamemode
+        Box::new(NotificationsOptimizer::new()),    // sys_notifications
         Box::new(ServicesOptimizer),                // sys_services
         Box::new(SuspendBgOptimizer),               // sys_suspend_bg
     ]
