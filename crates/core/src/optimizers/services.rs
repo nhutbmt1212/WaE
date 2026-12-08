@@ -221,7 +221,7 @@ impl Optimizer for ServicesOptimizer {
                 OpenServiceW(
                     scm,
                     windows::core::PCWSTR(service_name_wide.as_ptr()),
-                    SERVICE_START,
+                    SERVICE_START | SERVICE_QUERY_STATUS,
                 )
             };
 
