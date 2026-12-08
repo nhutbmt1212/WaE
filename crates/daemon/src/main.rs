@@ -47,7 +47,11 @@ enum Command {
         parent: u32,
     },
     /// Install scheduled task for autostart on logon
-    InstallAutostart,
+    InstallAutostart {
+        /// Path to config file (absolute path will be embedded in the task)
+        #[arg(long, default_value = "config.toml")]
+        config: PathBuf,
+    },
     /// Uninstall scheduled task for autostart
     UninstallAutostart,
 }
@@ -61,8 +65,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Handle autostart subcommands
-    if let Some(Command::InstallAutostart) = args.command {
-        return install();
+    if let Some(Command::InstallAutostart { config }) = args.command {
+        return install(Some(&config));
     }
     if let Some(Command::UninstallAutostart) = args.command {
         return uninstall();

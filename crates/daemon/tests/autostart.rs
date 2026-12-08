@@ -1,6 +1,7 @@
 //! Autostart scheduled task tests
 
 use gameboost_daemon::autostart::{build_install_args, build_uninstall_args, install, is_installed, uninstall};
+use std::path::Path;
 
 #[test]
 fn is_installed_returns_bool_without_panic() {
@@ -20,18 +21,40 @@ fn uninstall_when_not_installed_returns_ok() {
 }
 
 #[test]
-fn build_install_args_constructs_correct_command() {
-    // Test the command-line builder function with a synthetic spaced path
+fn build_install_args_constructs_correct_command_without_config() {
+    // Test the command-line builder function with a synthetic spaced path, no config
     let exe_path = r#"C:\Program Files\GameBoost\gameboost-daemon.exe"#;
-    let args = build_install_args(exe_path);
+    let args = build_install_args(exe_path, None);
 
     // Verify the structure: schtasks /Create /TN "GameBoostDaemon" /TR "\"<exe>\"" /SC ONLOGON /RL HIGHEST /F
     assert_eq!(args[0], "/Create");
     assert_eq!(args[1], "/TN");
     assert_eq!(args[2], "GameBoostDaemon");
     assert_eq!(args[3], "/TR");
-    // The /TR value should have the exe path double-quoted inside
+    // The /TR value should have the exe path double-quoted inside, no --config
     assert_eq!(args[4], format!("\"{}\"", exe_path));
+    assert_eq!(args[5], "/SC");
+    assert_eq!(args[6], "ONLOGON");
+    assert_eq!(args[7], "/RL");
+    assert_eq!(args[8], "HIGHEST");
+    assert_eq!(args[9], "/F");
+}
+
+#[test]
+fn build_install_args_constructs_correct_command_with_config() {
+    // Test the command-line builder with explicit config path
+    let exe_path = r#"C:\Program Files\GameBoost\gameboost-daemon.exe"#;
+    let config_path = r#"C:\Configs\gameboost.toml"#;
+    let args = build_install_args(exe_path, Some(config_path));
+
+    // Verify the structure includes --config with absolute path
+    assert_eq!(args[0], "/Create");
+    assert_eq!(args[1], "/TN");
+    assert_eq!(args[2], "GameBoostDaemon");
+    assert_eq!(args[3], "/TR");
+    // The /TR value should have exe path AND --config with absolute path
+    let expected_tr = format!("\"{}\" --config \"{}\"", exe_path, config_path);
+    assert_eq!(args[4], expected_tr);
     assert_eq!(args[5], "/SC");
     assert_eq!(args[6], "ONLOGON");
     assert_eq!(args[7], "/RL");
@@ -59,8 +82,8 @@ fn elevation_gated_install_uninstall_cycle() {
     // Check if we're elevated
     assert!(is_elevated(), "Test requires elevation (run as Administrator)");
 
-    // Install
-    let result = install();
+    // Install with default config (will resolve to absolute)
+    let result = install(Some(Path::new("config.toml")));
     assert!(result.is_ok(), "install failed: {:?}", result);
 
     // Verify installed
