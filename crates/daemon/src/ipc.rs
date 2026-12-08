@@ -459,26 +459,28 @@ fn handle_autostart_status() -> Value {
     })
 }
 
+/// Build autostart response from a Result, propagating errors as ok:false responses.
+pub fn autostart_response(result: Result<()>) -> Value {
+    match result {
+        Ok(_) => {
+            let installed = is_installed();
+            serde_json::json!({ "ok": true, "installed": installed })
+        }
+        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
 /// Handle autostart_on command
 fn handle_autostart_on() -> Value {
-    // Get current exe path for install
-    let current_exe = std::env::current_exe().expect("failed to get current exe path");
-    let result = install(Some(&current_exe));
-    let installed = result.is_ok() && is_installed();
-    serde_json::json!({
-        "ok": true,
-        "installed": installed
-    })
+    // install() resolves the exe path internally; pass None for config_path (use default)
+    let result = install(None);
+    autostart_response(result)
 }
 
 /// Handle autostart_off command
 fn handle_autostart_off() -> Value {
-    let _result = uninstall();
-    let installed = is_installed(); // Actual state after uninstall attempt
-    serde_json::json!({
-        "ok": true,
-        "installed": installed
-    })
+    let result = uninstall();
+    autostart_response(result)
 }
 
 /// Handle killswitch command

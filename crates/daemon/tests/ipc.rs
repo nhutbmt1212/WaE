@@ -13,7 +13,7 @@
 // (j) unknown command returns error
 
 use gameboost_daemon::coordinator::Coordinator;
-use gameboost_daemon::ipc::{send_command_to_pipe, spawn_server_with_options, ServerOptions};
+use gameboost_daemon::ipc::{autostart_response, send_command_to_pipe, spawn_server_with_options, ServerOptions};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -306,9 +306,9 @@ fn test_autostart_status_returns_installed() {
     handle.join().expect("server thread panicked");
 }
 
-/// Test autostart_on command returns ok + installed bool (may be false without elevation)
+/// Test autostart_on command returns ok:true+installed on success, ok:false+error on failure
 #[test]
-fn test_autostart_on_returns_installed() {
+fn test_autostart_on_returns_installed_or_error() {
     let pipe_name = unique_pipe_name("autostart-on");
     let coordinator = Arc::new(Mutex::new(make_test_coordinator()));
     let shutdown_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -325,19 +325,30 @@ fn test_autostart_on_returns_installed() {
     // Send autostart_on command
     let response = send_command_to_pipe(&pipe_name, "autostart_on").expect("send_command failed");
 
-    assert_eq!(response.get("ok").and_then(|v| v.as_bool()), Some(true));
-    let installed = response.get("installed");
-    assert!(installed.is_some(), "Expected installed field in response");
-    assert!(installed.unwrap().is_boolean(), "Expected installed to be a boolean");
+    // Should return either ok:true with installed bool, or ok:false with error
+    let ok = response.get("ok").and_then(|v| v.as_bool()).unwrap();
+    if ok {
+        // Success path
+        let installed = response.get("installed");
+        assert!(installed.is_some(), "Expected installed field on success");
+        assert!(installed.unwrap().is_boolean(), "Expected installed to be boolean");
+        assert!(response.get("error").is_none(), "Should not have error on success");
+    } else {
+        // Error path (expected without elevation)
+        let error = response.get("error");
+        assert!(error.is_some(), "Expected error field on failure");
+        assert!(error.unwrap().is_string(), "Error should be string");
+        assert!(response.get("installed").is_none(), "Should not have installed on failure");
+    }
 
     // Shutdown server
     shutdown_flag.store(true, std::sync::atomic::Ordering::SeqCst);
     handle.join().expect("server thread panicked");
 }
 
-/// Test autostart_off command returns ok + installed bool
+/// Test autostart_off command returns ok:true+installed on success, ok:false+error on failure
 #[test]
-fn test_autostart_off_returns_installed() {
+fn test_autostart_off_returns_installed_or_error() {
     let pipe_name = unique_pipe_name("autostart-off");
     let coordinator = Arc::new(Mutex::new(make_test_coordinator()));
     let shutdown_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -354,10 +365,21 @@ fn test_autostart_off_returns_installed() {
     // Send autostart_off command
     let response = send_command_to_pipe(&pipe_name, "autostart_off").expect("send_command failed");
 
-    assert_eq!(response.get("ok").and_then(|v| v.as_bool()), Some(true));
-    let installed = response.get("installed");
-    assert!(installed.is_some(), "Expected installed field in response");
-    assert!(installed.unwrap().is_boolean(), "Expected installed to be a boolean");
+    // Should return either ok:true with installed bool, or ok:false with error
+    let ok = response.get("ok").and_then(|v| v.as_bool()).unwrap();
+    if ok {
+        // Success path
+        let installed = response.get("installed");
+        assert!(installed.is_some(), "Expected installed field on success");
+        assert!(installed.unwrap().is_boolean(), "Expected installed to be boolean");
+        assert!(response.get("error").is_none(), "Should not have error on success");
+    } else {
+        // Error path
+        let error = response.get("error");
+        assert!(error.is_some(), "Expected error field on failure");
+        assert!(error.unwrap().is_string(), "Error should be string");
+        assert!(response.get("installed").is_none(), "Should not have installed on failure");
+    }
 
     // Shutdown server
     shutdown_flag.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -391,4 +413,29 @@ fn test_unknown_command_returns_error() {
     // Shutdown server
     shutdown_flag.store(true, std::sync::atomic::Ordering::SeqCst);
     handle.join().expect("server thread panicked");
+}
+
+/// Unit tests for autostart_response helper
+#[cfg(test)]
+mod autostart_response_tests {
+    use super::autostart_response;
+
+    #[test]
+    fn autostart_response_ok_returns_ok_true_with_installed() {
+        let response = autostart_response(Ok(()));
+        assert_eq!(response.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert!(response.get("installed").is_some());
+        assert!(response.get("installed").unwrap().is_boolean());
+        assert!(response.get("error").is_none());
+    }
+
+    #[test]
+    fn autostart_response_err_returns_ok_false_with_error() {
+        let response = autostart_response(Err::<(), _>(anyhow::anyhow!("install failed")));
+        assert_eq!(response.get("ok").and_then(|v| v.as_bool()), Some(false));
+        let error = response.get("error");
+        assert!(error.is_some(), "Expected error field");
+        assert_eq!(error.unwrap().as_str(), Some("install failed"));
+        assert!(response.get("installed").is_none());
+    }
 }
