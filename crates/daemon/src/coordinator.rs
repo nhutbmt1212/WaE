@@ -35,6 +35,10 @@ pub struct Coordinator {
     last_watchdog_spawn: Option<Instant>,
     /// True if killswitch_prepare has been called - prevents any re-apply race in poll_once
     killswitch_triggered: bool,
+    /// Cached CPU usage percentage (updated each poll loop)
+    cpu_percent: f32,
+    /// Cached RAM usage percentage (updated each poll loop)
+    ram_percent: f32,
 }
 
 impl Coordinator {
@@ -53,6 +57,8 @@ impl Coordinator {
             watchdog_child: None,
             last_watchdog_spawn: None,
             killswitch_triggered: false,
+            cpu_percent: 0.0,
+            ram_percent: 0.0,
         }
     }
 
@@ -80,6 +86,23 @@ impl Coordinator {
             .as_ref()
             .map(|s| s.applied_tiers().to_vec())
             .unwrap_or_default()
+    }
+
+    /// Returns the current profile name if a session is active.
+    pub fn profile_name(&self) -> Option<&str> {
+        self.current_profile.as_deref()
+    }
+
+    /// Returns the cached system usage (cpu_percent, ram_percent).
+    pub fn system_usage(&self) -> (f32, f32) {
+        (self.cpu_percent, self.ram_percent)
+    }
+
+    /// Updates the cached system usage values.
+    /// Called from the poll loop after refreshing sysinfo.
+    pub fn update_system_usage(&mut self, cpu: f32, ram: f32) {
+        self.cpu_percent = cpu;
+        self.ram_percent = ram;
     }
 
     /// Kill-switch preparation phase: revert all optimizations and take watchdog handle.

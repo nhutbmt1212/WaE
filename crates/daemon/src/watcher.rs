@@ -28,11 +28,20 @@ where
             break;
         }
 
-        // Refresh processes using the reused System instance
+        // Refresh processes AND system info using the reused System instance
         system.refresh_processes(ProcessesToUpdate::All);
+        system.refresh_memory();
+        system.refresh_cpu_usage();
 
-        // Lock coordinator only for the poll_once call
+        // Compute CPU and RAM percentages
+        let cpu_percent = system.global_cpu_usage();
+        let total_mem = system.total_memory() as f32;
+        let used_mem = system.used_memory() as f32;
+        let ram_percent = if total_mem > 0.0 { (used_mem / total_mem) * 100.0 } else { 0.0 };
+
+        // Lock coordinator only for the poll_once call and update_system_usage
         let mut coord_guard = coordinator.lock().unwrap();
+        coord_guard.update_system_usage(cpu_percent, ram_percent);
         match coord_guard.poll_once(&system) {
             Ok(_) => {}
             Err(e) => {

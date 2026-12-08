@@ -8,6 +8,7 @@
 //            {"ok": false, "error": "..."}
 
 use crate::coordinator::Coordinator;
+use crate::autostart::{install, uninstall, is_installed};
 use anyhow::{Context, Result};
 use gameboost_core::process::exe_path;
 use serde_json::Value;
@@ -413,6 +414,9 @@ where
     let cmd = match request.get("cmd").and_then(|v| v.as_str()) {
         Some("status") => handle_status(coordinator),
         Some("killswitch") => handle_killswitch(coordinator),
+        Some("autostart_status") => handle_autostart_status(),
+        Some("autostart_on") => handle_autostart_on(),
+        Some("autostart_off") => handle_autostart_off(),
         Some(unknown) => {
             let err = format!("unknown command: {}", unknown);
             send_error_response(pipe_handle, &err);
@@ -434,11 +438,49 @@ where
 fn handle_status(coordinator: &Arc<Mutex<Coordinator>>) -> Value {
     let coord = coordinator.lock().unwrap();
     let applied_tiers = coord.applied_tiers();
+    let profile = coord.profile_name().map(|s| s.to_string());
+    let (cpu_percent, ram_percent) = coord.system_usage();
 
     serde_json::json!({
         "ok": true,
-        "applied_tiers": applied_tiers
+        "applied_tiers": applied_tiers,
+        "profile": profile,
+        "cpu_percent": cpu_percent,
+        "ram_percent": ram_percent
     })
+}
+
+/// Handle autostart_status command
+fn handle_autostart_status() -> Value {
+    let installed = is_installed();
+    serde_json::json!({
+        "ok": true,
+        "installed": installed
+    })
+}
+
+/// Build autostart response from a Result, propagating errors as ok:false responses.
+pub fn autostart_response(result: Result<()>) -> Value {
+    match result {
+        Ok(_) => {
+            let installed = is_installed();
+            serde_json::json!({ "ok": true, "installed": installed })
+        }
+        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
+/// Handle autostart_on command
+fn handle_autostart_on() -> Value {
+    // install() resolves the exe path internally; pass None for config_path (use default)
+    let result = install(None);
+    autostart_response(result)
+}
+
+/// Handle autostart_off command
+fn handle_autostart_off() -> Value {
+    let result = uninstall();
+    autostart_response(result)
 }
 
 /// Handle killswitch command
