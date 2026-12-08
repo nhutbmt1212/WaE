@@ -317,6 +317,11 @@ impl Coordinator {
         // Write-ahead: persist first, then mutate state
         std::fs::write(&self.session_path, content)?;
 
+        // Log any warnings from session start
+        for warning in session.warnings() {
+            eprintln!("warning: {}", warning);
+        }
+
         self.session = Some(session);
         self.current_profile = Some(profile_name.clone());
 
@@ -429,6 +434,11 @@ impl Coordinator {
             // On write failure, restore session state
             *session = old_session;
             return Err(e.into());
+        }
+
+        // Log any warnings from enforce
+        for warning in session.warnings() {
+            eprintln!("warning: {}", warning);
         }
 
         Ok(PollOutcome::Enforced(tiers))

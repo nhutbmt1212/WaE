@@ -19,6 +19,8 @@ pub struct Session {
     profile_name: String,
     /// Timestamp when the session was started (Unix epoch seconds as string).
     timestamp: String,
+    /// Warnings collected during apply/enforce operations.
+    warnings: Vec<String>,
 }
 
 impl Session {
@@ -56,6 +58,7 @@ impl Session {
         // Apply optimizers in order
         let mut applied = Vec::new();
         let mut tier_ids = Vec::new();
+        let mut warnings = Vec::new();
         for optimizer in all_optimizers() {
             let tier_id = optimizer.id();
 
@@ -76,8 +79,8 @@ impl Session {
                     tier_ids.push(tier_id.to_string());
                 }
                 Err(e) => {
-                    // Warn to stderr but continue with remaining tiers (graceful degradation)
-                    eprintln!("warning: optimizer '{}' failed to apply: {}", tier_id, e);
+                    // Collect warning instead of printing to stderr
+                    warnings.push(format!("optimizer '{}' failed to apply: {}", tier_id, e));
                 }
             }
         }
@@ -93,6 +96,7 @@ impl Session {
             tier_ids,
             profile_name: profile.name.clone(),
             timestamp,
+            warnings,
         })
     }
 
@@ -142,6 +146,16 @@ impl Session {
         &self.tier_ids
     }
 
+    /// Returns the collected warnings.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Takes the collected warnings, leaving an empty vec.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
     /// Serialize the session to JSON for persistence.
     pub fn to_json(&self) -> Value {
         let applied_json: Vec<Value> = self
@@ -158,7 +172,8 @@ impl Session {
         serde_json::json!({
             "profile_name": self.profile_name,
             "timestamp": self.timestamp,
-            "applied": applied_json
+            "applied": applied_json,
+            "warnings": self.warnings
         })
     }
 
@@ -197,11 +212,23 @@ impl Session {
 
         let tier_ids = applied.iter().map(|(tier, _)| tier.clone()).collect();
 
+        // Warnings field is optional for backward compatibility
+        let warnings = v
+            .get("warnings")
+            .and_then(|w| w.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Ok(Session {
             applied,
             tier_ids,
             profile_name,
             timestamp,
+            warnings,
         })
     }
 
@@ -320,7 +347,7 @@ impl Session {
                             e
                         ));
                     } else {
-                        eprintln!("warning: optimizer '{}' failed during enforce: {}", tier_id, e);
+                        self.warnings.push(format!("optimizer '{}' failed during enforce: {}", tier_id, e));
                         continue;
                     }
                 }

@@ -5,7 +5,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SERVICE_QUERY_STATUS,
-    SERVICE_RUNNING, SERVICE_STOPPED, SC_MANAGER_ALL_ACCESS, SC_STATUS_TYPE,
+    SERVICE_RUNNING, SERVICE_STOPPED, SC_MANAGER_ALL_ACCESS, SC_STATUS_PROCESS_INFO,
 };
 use windows::Win32::UI::Shell::IsUserAnAdmin;
 
@@ -47,7 +47,7 @@ fn query_service_status(service_name: &str) -> Option<u32> {
     let result = unsafe {
         QueryServiceStatusEx(
             service,
-            SC_STATUS_TYPE(0),
+            SC_STATUS_PROCESS_INFO,
             Some(std::slice::from_raw_parts_mut(
                 &mut status as *mut _ as *mut u8,
                 status_size,
@@ -157,8 +157,27 @@ fn services_sysmain_stop_start_roundtrip_elevated() {
     // Apply - should stop the service
     let undo = optimizer.apply(&ctx).expect("apply should succeed when elevated");
 
+    // Panic guard: ensure revert is called even if asserts panic
+    struct RevertGuard {
+        optimizer: ServicesOptimizer,
+        undo: serde_json::Value,
+        defused: bool,
+    }
+    impl Drop for RevertGuard {
+        fn drop(&mut self) {
+            if !self.defused {
+                let _ = self.optimizer.revert(&self.undo);
+            }
+        }
+    }
+    let mut guard = RevertGuard {
+        optimizer,
+        undo,
+        defused: false,
+    };
+
     // Verify undo structure
-    let entries = undo.get("entries").and_then(|v| v.as_array()).expect("entries should be array");
+    let entries = guard.undo.get("entries").and_then(|v| v.as_array()).expect("entries should be array");
     if was_running {
         assert_eq!(entries.len(), 1, "Should have one entry for running service");
         let entry = &entries[0];
@@ -175,7 +194,7 @@ fn services_sysmain_stop_start_roundtrip_elevated() {
     }
 
     // Revert - should start the service
-    optimizer.revert(&undo).expect("revert should succeed");
+    guard.optimizer.revert(&guard.undo).expect("revert should succeed");
 
     // Verify service is restored to original state
     let after_revert_state = query_service_status("SysMain").expect("Failed to query SysMain status after revert");
@@ -184,6 +203,9 @@ fn services_sysmain_stop_start_roundtrip_elevated() {
     } else {
         assert_eq!(after_revert_state, SERVICE_STOPPED.0, "Service should remain stopped after revert");
     }
+
+    // Defuse the guard since revert succeeded
+    guard.defused = true;
 }
 
 #[test]

@@ -59,6 +59,11 @@ fn cmd_apply(config_path: PathBuf, game_name: String) -> Result<()> {
         println!("{}", tier);
     }
 
+    // Log any warnings from session start
+    for warning in session.warnings() {
+        eprintln!("warning: {}", warning);
+    }
+
     // Write session JSON to gameboost-session.json in cwd
     let session_json = session.to_json();
     let json_str = serde_json::to_string_pretty(&session_json)?;

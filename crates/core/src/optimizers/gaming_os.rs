@@ -219,14 +219,9 @@ impl Optimizer for MMCSSOptimizer {
             let name = parts[1];
 
             if old_value.is_null() {
-                // Value was absent before - determine type from name and delete appropriately
-                if name == MMCSS_SFIO_PRIORITY {
-                    delete_value(HKEY_LOCAL_MACHINE, path, name)
-                        .with_context(|| format!("Failed to delete {}\\{}", path, name))?;
-                } else {
-                    delete_value(HKEY_LOCAL_MACHINE, path, name)
-                        .with_context(|| format!("Failed to delete {}\\{}", path, name))?;
-                }
+                // Value was absent before - delete it
+                delete_value(HKEY_LOCAL_MACHINE, path, name)
+                    .with_context(|| format!("Failed to delete {}\\{}", path, name))?;
             } else if let Some(v) = old_value.as_u64() {
                 // DWORD value - restore
                 write_dword(HKEY_LOCAL_MACHINE, path, name, v as u32)

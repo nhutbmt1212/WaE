@@ -7,7 +7,7 @@ use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
     StartServiceW, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
     SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, SC_MANAGER_ALL_ACCESS,
-    SC_MANAGER_CONNECT, SC_STATUS_TYPE, SC_HANDLE,
+    SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SC_HANDLE,
 };
 
 /// Optimizer for stopping/starting Windows services (sys_services)
@@ -93,7 +93,7 @@ impl Optimizer for ServicesOptimizer {
             let query_result = unsafe {
                 QueryServiceStatusEx(
                     service,
-                    SC_STATUS_TYPE(0), // SC_STATUS_PROCESS_INFO
+                    SC_STATUS_PROCESS_INFO,
                     Some(std::slice::from_raw_parts_mut(
                         &mut status as *mut _ as *mut u8,
                         status_size,
@@ -130,7 +130,7 @@ impl Optimizer for ServicesOptimizer {
                             let check_result = unsafe {
                                 QueryServiceStatusEx(
                                     service,
-                                    SC_STATUS_TYPE(0),
+                                    SC_STATUS_PROCESS_INFO,
                                     Some(std::slice::from_raw_parts_mut(
                                         &mut check_status as *mut _ as *mut u8,
                                         check_size,
@@ -249,7 +249,7 @@ impl Optimizer for ServicesOptimizer {
                     let check_result = unsafe {
                         QueryServiceStatusEx(
                             service,
-                            SC_STATUS_TYPE(0),
+                            SC_STATUS_PROCESS_INFO,
                             Some(std::slice::from_raw_parts_mut(
                                 &mut check_status as *mut _ as *mut u8,
                                 check_size,
