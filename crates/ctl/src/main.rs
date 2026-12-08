@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use gameboost_core::config::Config;
 use gameboost_core::registry_map::all_optimizers;
 use gameboost_core::session::Session;
+use gameboost_daemon::send_command;
 use std::fs;
 use std::path::PathBuf;
 
@@ -26,8 +27,10 @@ enum Commands {
     },
     /// Revert applied optimizations
     Revert,
-    /// Show current optimization status
+    /// Show current optimization status (queries daemon if running, falls back to local tier support)
     Status,
+    /// Trigger daemon killswitch: revert all optimizations and stop watchdog
+    Killswitch,
 }
 
 fn main() -> Result<()> {
@@ -37,6 +40,7 @@ fn main() -> Result<()> {
         Commands::Apply { config, game } => cmd_apply(config, game),
         Commands::Revert => cmd_revert(),
         Commands::Status => cmd_status(),
+        Commands::Killswitch => cmd_killswitch(),
     }
 }
 
@@ -108,9 +112,67 @@ fn cmd_revert() -> Result<()> {
 }
 
 fn cmd_status() -> Result<()> {
-    for optimizer in all_optimizers() {
-        let supported = if optimizer.is_supported() { "supported" } else { "unsupported" };
-        println!("{}: {}", optimizer.id(), supported);
+    // Try to query daemon first
+    match send_command("status") {
+        Ok(response) => {
+            println!("daemon: connected");
+            if let Some(tiers) = response.get("applied_tiers").and_then(|v| v.as_array()) {
+                for tier in tiers {
+                    if let Some(tier_str) = tier.as_str() {
+                        println!("{}", tier_str);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(e) => {
+            // Fall back to local tier support listing
+            eprintln!("daemon: not running (showing local tier support): {}", e);
+            for optimizer in all_optimizers() {
+                let supported = if optimizer.is_supported() { "supported" } else { "unsupported" };
+                println!("{}: {}", optimizer.id(), supported);
+            }
+            Ok(())
+        }
     }
+}
+
+/// Trigger daemon killswitch: revert all optimizations and stop watchdog
+fn cmd_killswitch() -> Result<()> {
+    let response = send_command("killswitch")
+        .context("daemon not running (named pipe not found) — start gameboost-daemon first")?;
+
+    // Print response JSON pretty
+    let json_str = serde_json::to_string_pretty(&response)?;
+    println!("{}", json_str);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn killswitch_subcommand_parses() {
+        let cli = Cli::parse_from(["gameboostctl", "killswitch"]);
+        assert!(matches!(cli.command, Commands::Killswitch));
+    }
+
+    #[test]
+    fn status_subcommand_parses() {
+        let cli = Cli::parse_from(["gameboostctl", "status"]);
+        assert!(matches!(cli.command, Commands::Status));
+    }
+
+    #[test]
+    fn apply_subcommand_parses() {
+        let cli = Cli::parse_from(["gameboostctl", "apply", "--config", "test.toml", "--game", "TestGame"]);
+        assert!(matches!(cli.command, Commands::Apply { ref config, ref game } if config.as_os_str() == "test.toml" && game == "TestGame"));
+    }
+
+    #[test]
+    fn revert_subcommand_parses() {
+        let cli = Cli::parse_from(["gameboostctl", "revert"]);
+        assert!(matches!(cli.command, Commands::Revert));
+    }
 }
