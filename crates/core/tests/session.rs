@@ -425,61 +425,62 @@ fn session_enforce_new_pid_adds_entry_preserves_old_undo_and_revert_all_restores
 
 #[test]
 fn session_enforce_game_side_error_returns_err_and_undo_unchanged() {
-    // Test that if a game-side tier errors during enforce, the error is surfaced
-    // and the undo blob remains byte-identical.
+    // Test that if a game-side tier errors during enforce (e.g., protected PID hit),
+    // the error is surfaced and the undo blob remains byte-identical.
     //
-    // Note: In the test environment, sysinfo cannot see protected system processes
-    // (csrss.exe, lsass.exe, etc.), so we cannot trigger the protected PID error
-    // through the normal find_game_pids flow. This test verifies the error
-    // handling logic by testing the optimizer directly with a known error condition.
+    // Approach:
+    // 1. Start a session with a benign profile (ping.exe) so cpu_priority is applied.
+    // 2. Call enforce() with a profile that includes "services.exe" (protected name).
+    //    find_game_pids resolves the real services.exe PID by name (sysinfo sees names).
+    // 3. The game-side cpu_priority apply hits ensure_not_protected -> Err (protected).
+    // 4. enforce must return Err with tier id in message; to_json must be byte-identical.
 
-    use gameboost_core::optimizer::{ApplyCtx, Optimizer};
-    use gameboost_core::optimizers::cpu::PriorityOptimizer;
-    use gameboost_core::config::{GameProfile, Settings};
-    use serde_json::json;
-    use std::collections::BTreeSet;
+    // Step 1: Start session with benign process to establish applied cpu_priority
+    let (exe_name, _guard, _temp_dir) = spawn_unique_ping();
+    let pid = _guard.0.id();
+    assert!(wait_for_pid(pid, Duration::from_secs(10)), "pid {pid} not found");
 
-    // Create a profile and settings for testing
-    let mut tier_settings = std::collections::BTreeMap::new();
-    tier_settings.insert("cpu_priority".to_string(), json!({ "level": "high" }));
-    let profile = GameProfile {
-        name: "test".to_string(),
-        exes: vec!["ping.exe".to_string()],
-        enabled_tiers: BTreeSet::new(),
-        tier_settings,
-    };
-    let settings = Settings::default();
+    let mut enabled_tiers = BTreeSet::new();
+    enabled_tiers.insert("cpu_priority".to_string());
+    let start_profile = make_test_profile_unique(vec![exe_name], enabled_tiers);
+    let settings = make_settings();
 
-    // Test that PriorityOptimizer.apply returns Err for pid 4 (System process - access denied)
-    // This is the same error path that would be hit for a protected PID
-    let ctx = ApplyCtx {
-        game_pids: vec![4], // System process PID - causes access denied
-        background_pids: vec![],
-        profile: &profile,
-        settings: &settings,
-    };
+    let mut session = Session::start(&start_profile, &settings).expect("Session::start should succeed");
+    assert_eq!(session.applied_tiers(), &["cpu_priority"], "cpu_priority should be applied");
 
-    let optimizer = PriorityOptimizer;
-    let result = optimizer.apply(&ctx);
-    assert!(result.is_err(), "PriorityOptimizer.apply should return Err for pid 4 (access denied)");
-    let err_msg = result.unwrap_err().to_string();
-    assert!(
-        err_msg.contains("4"),
-        "error should mention the failing pid, got: {err_msg}"
+    // Capture entire JSON before enforce
+    let json_before = session.to_json();
+
+    // Step 2: Call enforce with profile that includes protected exe name
+    // explorer.exe is visible to sysinfo AND on the protected list
+    let enforce_profile = make_test_profile_unique(
+        vec!["explorer.exe".to_string()],  // protected process name visible to sysinfo
+        BTreeSet::from(["cpu_priority".to_string()])
     );
 
-    // Now test that session::enforce would surface this error for game-side tiers
-    // We can't easily test this through enforce() because find_game_pids doesn't
-    // return system PIDs, but the error handling logic in enforce() is:
-    // - Game-side tiers (cpu_priority, cpu_ecoqos, cpu_affinity): return Err
-    // - Background-side tiers (cpu_priority_bg, cpu_ecoqos_bg, sys_suspend_bg): log and continue
+    // Step 3: enforce should error on game-side tier (cpu_priority) for protected PID
+    let result = session.enforce(&enforce_profile, &settings);
 
-    // Verify the GAME_SIDE_TIERS constant includes the correct tiers
-    const GAME_SIDE_TIERS: &[&str] = &["cpu_priority", "cpu_ecoqos", "cpu_affinity"];
-    assert!(GAME_SIDE_TIERS.contains(&"cpu_priority"));
-    assert!(GAME_SIDE_TIERS.contains(&"cpu_ecoqos"));
-    assert!(GAME_SIDE_TIERS.contains(&"cpu_affinity"));
-    assert!(!GAME_SIDE_TIERS.contains(&"cpu_priority_bg"));
-    assert!(!GAME_SIDE_TIERS.contains(&"cpu_ecoqos_bg"));
-    assert!(!GAME_SIDE_TIERS.contains(&"sys_suspend_bg"));
+    // Step 4: Assert error surfaced and undo blob unchanged
+    assert!(result.is_err(), "enforce should return Err for game-side tier on protected PID, got Ok({:?})", result);
+    let err_msg = result.unwrap_err().to_string();
+    assert!(
+        err_msg.contains("cpu_priority"),
+        "error should mention cpu_priority tier, got: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("protected") || err_msg.contains("blacklist") || err_msg.contains("explorer"),
+        "error should indicate protected/blacklist issue, got: {err_msg}"
+    );
+
+    // The ENTIRE undo blob should be byte-identical (no partial changes)
+    let json_after = session.to_json();
+    assert_eq!(
+        json_before.to_string(),
+        json_after.to_string(),
+        "to_json should be byte-identical before/after enforce when game-side tier errors"
+    );
+
+    // Applied tiers should still be just cpu_priority (no new tiers added, no tiers removed)
+    assert_eq!(session.applied_tiers(), &["cpu_priority"]);
 }
