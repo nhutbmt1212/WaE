@@ -219,6 +219,12 @@ impl Session {
     /// re-applied. Tiers enabled later that were never applied are out of scope.
     ///
     /// Existing undo entries are NEVER overwritten (pid-dedupe merge).
+    ///
+    /// Error handling:
+    /// - Game-side tiers (cpu_priority, cpu_ecoqos, cpu_affinity): errors from apply()
+    ///   are surfaced (return Err) because these tiers error on protected PIDs.
+    /// - Background-side tiers (cpu_priority_bg, cpu_ecoqos_bg, sys_suspend_bg):
+    ///   errors are logged and skipped (they skip protected PIDs internally).
     pub fn enforce(&mut self, profile: &GameProfile, settings: &Settings) -> Result<Vec<String>> {
         // Re-resolve game PIDs
         let game_pids = find_game_pids(&profile.exes);
@@ -246,6 +252,9 @@ impl Session {
             "cpu_ecoqos_bg",
             "sys_suspend_bg",
         ];
+
+        // Game-side tiers that surface errors on protected PIDs
+        const GAME_SIDE_TIERS: &[&str] = &["cpu_priority", "cpu_ecoqos", "cpu_affinity"];
 
         let mut tiers_with_new_entries = Vec::new();
 
@@ -282,9 +291,19 @@ impl Session {
             let new_undo = match optimizer.apply(&ctx) {
                 Ok(undo) => undo,
                 Err(e) => {
-                    // Surface error per Result<Vec<String>> contract - log and continue
-                    eprintln!("warning: optimizer '{}' failed during enforce: {}", tier_id, e);
-                    continue;
+                    // Game-side tiers: surface the error (protected PID = Err from apply)
+                    // Background-side tiers: log and continue (they skip protected internally)
+                    let is_game_side = GAME_SIDE_TIERS.contains(&tier_id.as_str());
+                    if is_game_side {
+                        return Err(anyhow::anyhow!(
+                            "game-side tier '{}' failed during enforce: {}",
+                            tier_id,
+                            e
+                        ));
+                    } else {
+                        eprintln!("warning: optimizer '{}' failed during enforce: {}", tier_id, e);
+                        continue;
+                    }
                 }
             };
 
