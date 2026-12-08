@@ -145,9 +145,9 @@ fn ram_memcompress_revert_with_was_enabled_false_is_ok_and_no_shell() {
 }
 
 #[test]
-fn ram_memcompress_revert_with_was_enabled_true_shells_out() {
+fn ram_memcompress_revert_with_was_enabled_true_errors_cleanly_when_unelevated() {
     // When undo has was_enabled: true, revert should call Enable-MMAgent -mc
-    // This test may fail if not elevated, but should error cleanly
+    // This test verifies it errors cleanly when unelevated (no panic)
     let optimizer = MemCompressOptimizer::default();
     let undo = json!({ "was_enabled": true });
     let result = optimizer.revert(&undo);

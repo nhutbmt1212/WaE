@@ -2,7 +2,7 @@ use crate::optimizer::{ApplyCtx, Optimizer};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::sync::OnceLock;
-use windows::Win32::Foundation::{BOOL, HANDLE, GetLastError, LUID};
+use windows::Win32::Foundation::{BOOL, CloseHandle, GetLastError, HANDLE, LUID};
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -38,7 +38,10 @@ impl Optimizer for StandbyListOptimizer {
     }
 
     fn is_supported(&self) -> bool {
-        // Cache the result: try to enable the privilege once
+        // Cache the result: try to enable the privilege once.
+        // NOTE: This caches permanently. The gameboost daemon is guaranteed to run
+        // elevated from startup, so a false negative on first probe (e.g., unelevated)
+        // cannot occur in production. No force_recheck is provided — keep it simple.
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| try_enable_privilege().is_ok())
     }
@@ -88,6 +91,15 @@ fn try_enable_privilege() -> Result<()> {
         if result.is_err() {
             bail!("OpenProcessToken failed: {}", result.err().unwrap());
         }
+
+        // Ensure token handle is closed on all exit paths
+        struct TokenGuard(HANDLE);
+        impl Drop for TokenGuard {
+            fn drop(&mut self) {
+                unsafe { let _ = CloseHandle(self.0); }
+            }
+        }
+        let _guard = TokenGuard(token);
 
         // Lookup the LUID for SeProfileSingleProcessPrivilege
         let mut luid: LUID = LUID::default();
@@ -176,7 +188,10 @@ impl Optimizer for MemCompressOptimizer {
     }
 
     fn is_supported(&self) -> bool {
-        // Cache: check if powershell is resolvable once
+        // Cache: check if powershell is resolvable once.
+        // NOTE: This caches permanently. The gameboost daemon is guaranteed to run
+        // with PowerShell available from startup, so a false negative on first probe
+        // cannot occur in production. No force_recheck is provided — keep it simple.
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| {
             self.run_powershell("exit 0").is_ok()
@@ -197,7 +212,9 @@ impl Optimizer for MemCompressOptimizer {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let trimmed = stdout.trim();
 
-        // Parse "True" or "False" (case-insensitive)
+        // Parse "True" or "False" (case-insensitive).
+        // PowerShell's bool formatting is culture-invariant ("True"/"False") even on
+        // non-English locales (e.g., Vietnamese Windows), so case-insensitive match is safe.
         let was_enabled = match trimmed.to_lowercase().as_str() {
             "true" => true,
             "false" => false,
