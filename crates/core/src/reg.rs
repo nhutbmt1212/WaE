@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
     RegCreateKeyExW, RegDeleteKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW,
     RegOpenKeyExW, RegSetValueExW, HKEY, KEY_ALL_ACCESS, KEY_SET_VALUE, KEY_WOW64_64KEY,
@@ -32,6 +32,9 @@ fn open_or_create_key(hkey: HKEY, path: &str) -> Result<HKEY> {
         )
     };
 
+    if result.0 == ERROR_ACCESS_DENIED.0 {
+        anyhow::bail!("RegCreateKeyExW failed for path: {path}: elevation required (access denied)");
+    }
     result.ok().with_context(|| format!("RegCreateKeyExW failed for path: {path}"))?;
 
     Ok(subkey)
@@ -127,6 +130,9 @@ pub fn write_dword(hkey: HKEY, path: &str, value: &str, data: u32) -> Result<()>
         )
     };
 
+    if result.0 == ERROR_ACCESS_DENIED.0 {
+        anyhow::bail!("RegSetValueExW failed for {path}\\{value}: elevation required (access denied)");
+    }
     result.ok().with_context(|| format!("RegSetValueExW failed for {path}\\{value}"))?;
 
     let close_result: WIN32_ERROR = unsafe { windows::Win32::System::Registry::RegCloseKey(subkey) };
@@ -249,6 +255,9 @@ pub fn write_sz(hkey: HKEY, path: &str, value: &str, data: &str) -> Result<()> {
         )
     };
 
+    if result.0 == ERROR_ACCESS_DENIED.0 {
+        anyhow::bail!("RegSetValueExW (SZ) failed for {path}\\{value}: elevation required (access denied)");
+    }
     result.ok().with_context(|| format!("RegSetValueExW (SZ) failed for {path}\\{value}"))?;
 
     let close_result: WIN32_ERROR = unsafe { windows::Win32::System::Registry::RegCloseKey(subkey) };

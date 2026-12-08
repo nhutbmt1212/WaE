@@ -1,6 +1,7 @@
 pub mod cpu;
 pub mod cpu_bg;
 pub mod gpu;
+pub mod gaming_os;
 pub mod parking;
 pub mod ram;
 pub mod ram_deep;
