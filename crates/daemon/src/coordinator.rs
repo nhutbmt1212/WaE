@@ -1,9 +1,10 @@
 use gameboost_core::config::Config;
 use gameboost_core::session::Session;
-use gameboost_core::process::find_game_pids;
+use gameboost_core::process::find_game_pids_in;
 use std::fs;
 use std::path::PathBuf;
 use std::time::SystemTime;
+use sysinfo::System;
 
 /// Outcome of a single poll iteration.
 #[derive(Debug, PartialEq, Eq)]
@@ -46,8 +47,10 @@ impl Coordinator {
 
     /// Restore from a session file on boot.
     ///
-    /// If a session file exists, deserializes it, reverts all applied tiers,
-    /// deletes the session file, and returns the number of tiers reverted.
+    /// If a session file exists, deserializes it, reverts all applied tiers.
+    /// On fully successful revert (no failures), deletes the session file and returns Ok(reverted_count).
+    /// If revert_all has failures, returns Err listing the failed tiers and does NOT delete the file
+    /// (so it can be retried on next boot).
     /// If the file doesn't exist, returns Ok(0).
     /// If the file is corrupt, deletes it and returns Ok(0).
     pub fn boot_restore(&self) -> anyhow::Result<usize> {
@@ -86,21 +89,30 @@ impl Coordinator {
         let failures = session.revert_all();
         let reverted_count = applied_count - failures.len();
 
-        // Delete session file after successful revert
-        let _ = fs::remove_file(&self.session_path);
-
-        Ok(reverted_count)
+        if failures.is_empty() {
+            // Fully successful revert - delete session file
+            let _ = fs::remove_file(&self.session_path);
+            Ok(reverted_count)
+        } else {
+            // Some reverts failed - keep file for retry, return error with failed tiers
+            let failed_tiers: Vec<String> = failures.iter().map(|(t, _)| t.clone()).collect();
+            Err(anyhow::anyhow!(
+                "boot restore: {} tier(s) failed to revert: {:?}",
+                failures.len(),
+                failed_tiers
+            ))
+        }
     }
 
-    /// Perform a single poll iteration.
+    /// Perform a single poll iteration using the provided System instance.
     ///
     /// Checks for config reload, detects game state transitions, and manages sessions.
-    pub fn poll_once(&mut self) -> anyhow::Result<PollOutcome> {
+    pub fn poll_once(&mut self, system: &System) -> anyhow::Result<PollOutcome> {
         // Check config reload
         self.maybe_reload_config()?;
 
         // Find the first enabled profile with a running game
-        let (_profile_name, game_running) = self.find_running_game();
+        let (_profile_name, game_running) = self.find_running_game(system);
 
         match (self.session.as_ref(), game_running) {
             (None, Some(profile_name)) => {
@@ -111,7 +123,7 @@ impl Coordinator {
                 // Session exists, game still running (possibly same or different profile)
                 if self.current_profile.as_ref() == Some(&profile_name) {
                     // Same profile - enforce
-                    self.enforce_session()
+                    self.enforce_session(system)
                 } else {
                     // Different profile - revert old, start new
                     self.revert_session()?;
@@ -162,9 +174,9 @@ impl Coordinator {
     }
 
     /// Find the first enabled profile that has a running game process.
-    fn find_running_game(&self) -> (Option<String>, Option<String>) {
+    fn find_running_game(&self, system: &System) -> (Option<String>, Option<String>) {
         for profile in &self.config.games {
-            let pids = find_game_pids(&profile.exes);
+            let pids = find_game_pids_in(system, &profile.exes);
             if !pids.is_empty() {
                 return (Some(profile.name.clone()), Some(profile.name.clone()));
             }
@@ -173,6 +185,7 @@ impl Coordinator {
     }
 
     /// Start a new session for the given profile.
+    /// Write-ahead: writes session file first, then updates in-memory state.
     fn start_session(&mut self, profile_name: String) -> anyhow::Result<PollOutcome> {
         let profile = self
             .config
@@ -184,6 +197,8 @@ impl Coordinator {
         let session = Session::start(profile, &self.config.settings)?;
         let json = session.to_json();
         let content = serde_json::to_string_pretty(&json)?;
+
+        // Write-ahead: persist first, then mutate state
         std::fs::write(&self.session_path, content)?;
 
         self.session = Some(session);
@@ -193,7 +208,8 @@ impl Coordinator {
     }
 
     /// Enforce the current session (re-apply pid-based tiers).
-    fn enforce_session(&mut self) -> anyhow::Result<PollOutcome> {
+    /// Write-ahead: writes session file first, then updates in-memory state.
+    fn enforce_session(&mut self, system: &System) -> anyhow::Result<PollOutcome> {
         // Get the profile first (immutable borrow of self)
         let profile_name = self.current_profile.as_ref().unwrap().clone();
         let profile = self
@@ -206,9 +222,9 @@ impl Coordinator {
 
         // Now mutably borrow session
         let session = self.session.as_mut().unwrap();
-        let tiers = session.enforce(profile, &settings)?;
+        let tiers = session.enforce_with_system(profile, &settings, system)?;
 
-        // Write session file (need to drop mutable borrow first)
+        // Write-ahead: persist first, then mutate state (session already mutated by enforce_with_system)
         let json = session.to_json();
         let content = serde_json::to_string_pretty(&json)?;
         std::fs::write(&self.session_path, content)?;
@@ -217,9 +233,12 @@ impl Coordinator {
     }
 
     /// Revert the current session and clean up.
+    /// Write-ahead: writes session file first (empty), then updates in-memory state.
     fn revert_session(&mut self) -> anyhow::Result<PollOutcome> {
         let session = self.session.as_mut().unwrap();
         let failures = session.revert_all();
+
+        // Write-ahead: delete file first, then mutate state
         let _ = fs::remove_file(&self.session_path);
 
         self.session = None;

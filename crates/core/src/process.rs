@@ -5,7 +5,13 @@ use sysinfo::{Pid, ProcessesToUpdate, System};
 pub fn find_game_pids(exes: &[String]) -> Vec<u32> {
     let mut system = System::new_all();
     system.refresh_processes(ProcessesToUpdate::All);
+    find_game_pids_in(&system, exes)
+}
 
+/// Returns PIDs of processes matching any of the given executable names/paths,
+/// using the provided System instance (which should already be refreshed).
+/// Matching is case-insensitive and matches against both full path (exact) and basename.
+pub fn find_game_pids_in(system: &System, exes: &[String]) -> Vec<u32> {
     // Normalize target exes to lowercase for case-insensitive comparison
     let targets: Vec<String> = exes
         .iter()
@@ -44,7 +50,13 @@ pub fn find_game_pids(exes: &[String]) -> Vec<u32> {
 pub fn descendant_pids(roots: &[u32]) -> Vec<u32> {
     let mut system = System::new_all();
     system.refresh_processes(ProcessesToUpdate::All);
+    descendant_pids_in(&system, roots)
+}
 
+/// Returns all descendant PIDs of the given root PIDs via parent chains,
+/// using the provided System instance (which should already be refreshed).
+/// Excludes the root PIDs themselves.
+pub fn descendant_pids_in(system: &System, roots: &[u32]) -> Vec<u32> {
     let root_set: std::collections::HashSet<u32> = roots.iter().copied().collect();
     let mut descendants = Vec::new();
 

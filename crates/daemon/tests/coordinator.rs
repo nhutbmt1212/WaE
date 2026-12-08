@@ -2,17 +2,51 @@ use gameboost_core::config::{Config, GameProfile, Settings};
 use gameboost_daemon::{Coordinator, PollOutcome, run_poll_loop};
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use sysinfo::System;
 use tempfile::tempdir;
 
-fn make_test_config(dir: &std::path::Path) -> PathBuf {
+/// Drop guard to ensure child process is killed on scope exit (including panics).
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_test_cmd() -> ChildGuard {
+    let child = Command::new("cmd")
+        .arg("/c")
+        .arg("ping -n 30 127.0.0.1")
+        .spawn()
+        .expect("failed to spawn cmd");
+    ChildGuard(child)
+}
+
+fn wait_for_pid(pid: u32, timeout: Duration) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        let mut system = System::new_all();
+        system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+        if system.process(sysinfo::Pid::from(pid as usize)).is_some() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+fn make_test_config(dir: &std::path::Path, exe_name: &str) -> PathBuf {
     let config_path = dir.join("config.toml");
     let config = Config {
         games: vec![GameProfile {
             name: "test_game".to_string(),
-            exes: vec!["nonexistent_game.exe".to_string()],
+            exes: vec![exe_name.to_string()],
             enabled_tiers: std::collections::BTreeSet::from(["cpu_priority".to_string()]),
             tier_settings: std::collections::BTreeMap::new(),
         }],
@@ -41,10 +75,17 @@ fn make_session_file(session_path: &std::path::Path, applied: Vec<(&str, serde_j
     fs::write(session_path, serde_json::to_string_pretty(&session_json).unwrap()).unwrap();
 }
 
+fn make_failing_undo() -> serde_json::Value {
+    // This undo blob is malformed (missing "entries" array) so revert will fail
+    serde_json::json!({
+        "entries": "not an array"
+    })
+}
+
 #[test]
 fn boot_restore_no_file_returns_ok_zero() {
     let dir = tempdir().unwrap();
-    let config_path = make_test_config(dir.path());
+    let config_path = make_test_config(dir.path(), "nonexistent_game.exe");
     let session_path = dir.path().join("session.json");
 
     let coordinator = Coordinator::new(config_path, session_path);
@@ -55,7 +96,7 @@ fn boot_restore_no_file_returns_ok_zero() {
 #[test]
 fn boot_restore_fake_session_reverts_and_deletes_file() {
     let dir = tempdir().unwrap();
-    let config_path = make_test_config(dir.path());
+    let config_path = make_test_config(dir.path(), "nonexistent_game.exe");
     let session_path = dir.path().join("session.json");
 
     // Create a fake session with cpu_priority applied to a non-existent PID
@@ -75,7 +116,7 @@ fn boot_restore_fake_session_reverts_and_deletes_file() {
 #[test]
 fn boot_restore_corrupt_session_deletes_file_returns_ok_zero() {
     let dir = tempdir().unwrap();
-    let config_path = make_test_config(dir.path());
+    let config_path = make_test_config(dir.path(), "nonexistent_game.exe");
     let session_path = dir.path().join("session.json");
 
     // Write corrupt JSON
@@ -90,9 +131,29 @@ fn boot_restore_corrupt_session_deletes_file_returns_ok_zero() {
 }
 
 #[test]
+fn boot_restore_failed_revert_keeps_file_returns_err() {
+    let dir = tempdir().unwrap();
+    let config_path = make_test_config(dir.path(), "nonexistent_game.exe");
+    let session_path = dir.path().join("session.json");
+
+    // Create a session with a malformed undo that will cause revert to fail
+    let failing_undo = make_failing_undo();
+    make_session_file(&session_path, vec![("cpu_priority", failing_undo)]);
+
+    let coordinator = Coordinator::new(config_path.clone(), session_path.clone());
+    let result = coordinator.boot_restore();
+
+    // Should return Err because revert failed
+    assert!(result.is_err(), "expected Err when revert fails, got Ok({:?})", result);
+
+    // File should still exist for retry on next boot
+    assert!(session_path.exists(), "session file should be kept when revert fails");
+}
+
+#[test]
 fn run_poll_loop_shutdown_after_two_iterations_no_panic_no_session_file() {
     let dir = tempdir().unwrap();
-    let config_path = make_test_config(dir.path());
+    let config_path = make_test_config(dir.path(), "nonexistent_game.exe");
     let session_path = dir.path().join("session.json");
 
     let mut coordinator = Coordinator::new(config_path, session_path.clone());
@@ -122,11 +183,13 @@ fn run_poll_loop_shutdown_after_two_iterations_no_panic_no_session_file() {
 #[test]
 fn poll_once_idle_when_no_game_running() {
     let dir = tempdir().unwrap();
-    let config_path = make_test_config(dir.path());
+    let config_path = make_test_config(dir.path(), "nonexistent_game.exe");
     let session_path = dir.path().join("session.json");
 
     let mut coordinator = Coordinator::new(config_path, session_path);
-    let outcome = coordinator.poll_once().unwrap();
+    let mut system = System::new_all();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    let outcome = coordinator.poll_once(&system).unwrap();
 
     match outcome {
         PollOutcome::Idle => {}
@@ -135,7 +198,59 @@ fn poll_once_idle_when_no_game_running() {
 }
 
 #[test]
-fn poll_once_started_when_game_appears() {
-    // This test would need a real process to appear, which is complex in unit tests.
-    // We test the idle path above and the integration is covered by the shutdown test.
+fn poll_once_lifecycle_started_enforced_reverted() {
+    let dir = tempdir().unwrap();
+
+    // Spawn a real cmd.exe process (ping loop)
+    let guard = spawn_test_cmd();
+    let pid = guard.0.id();
+    assert!(wait_for_pid(pid, Duration::from_secs(10)), "pid {pid} not found");
+
+    // Create config pointing to cmd.exe
+    let config_path = make_test_config(dir.path(), "cmd.exe");
+    let session_path = dir.path().join("session.json");
+
+    let mut coordinator = Coordinator::new(config_path, session_path.clone());
+    let mut system = System::new_all();
+
+    // First poll: game appears -> Started
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    let outcome = coordinator.poll_once(&system).unwrap();
+    match outcome {
+        PollOutcome::Started(name) => assert_eq!(name, "test_game"),
+        _ => panic!("expected Started, got {:?}", outcome),
+    }
+    // Session file should exist now
+    assert!(session_path.exists(), "session file should exist after Started");
+
+    // Second poll: game still running -> Enforced (no new PIDs, so empty tiers list)
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    let outcome = coordinator.poll_once(&system).unwrap();
+    match outcome {
+        PollOutcome::Enforced(tiers) => {
+            // No new PIDs appeared, so enforced tiers list is empty - this is correct behavior
+            // enforce only returns tiers that received NEW entries
+            assert!(tiers.is_empty(), "expected empty enforced tiers (no new PIDs), got {:?}", tiers);
+        }
+        _ => panic!("expected Enforced, got {:?}", outcome),
+    }
+    // Session file should still exist
+    assert!(session_path.exists(), "session file should exist after Enforced");
+
+    // Kill the process
+    drop(guard);
+    std::thread::sleep(Duration::from_millis(500)); // give time for process to exit
+
+    // Third poll: game gone -> Reverted
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    let outcome = coordinator.poll_once(&system).unwrap();
+    match outcome {
+        PollOutcome::Reverted(failures) => {
+            // Should have no failures
+            assert!(failures.is_empty(), "expected no revert failures, got {:?}", failures);
+        }
+        _ => panic!("expected Reverted, got {:?}", outcome),
+    }
+    // Session file should be deleted
+    assert!(!session_path.exists(), "session file should be deleted after Reverted");
 }

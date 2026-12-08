@@ -23,9 +23,9 @@ where
         }
 
         // Refresh processes using the reused System instance
-        system.refresh_processes(ProcessesToUpdate::All, true);
+        system.refresh_processes(ProcessesToUpdate::All);
 
-        match coordinator.poll_once() {
+        match coordinator.poll_once(&system) {
             Ok(_) => {}
             Err(e) => {
                 eprintln!("error during poll: {}", e);

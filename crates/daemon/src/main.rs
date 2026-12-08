@@ -20,7 +20,7 @@ struct Args {
     #[arg(long, default_value = "session.json")]
     session: PathBuf,
 
-    /// Poll interval in seconds
+    /// Poll interval in seconds (minimum 1)
     #[arg(long, default_value = "1")]
     interval: u64,
 }
@@ -30,7 +30,9 @@ fn main() -> anyhow::Result<()> {
 
     let config_path = args.config;
     let session_path = args.session;
-    let interval = std::time::Duration::from_secs(args.interval);
+    // Clamp interval to minimum 1 second to avoid busy loop
+    let interval_secs = args.interval.max(1);
+    let interval = std::time::Duration::from_secs(interval_secs);
 
     // Set up Ctrl-C handler
     let shutdown_flag = Arc::new(AtomicBool::new(false));

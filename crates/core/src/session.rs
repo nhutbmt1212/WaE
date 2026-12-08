@@ -1,11 +1,12 @@
 use crate::config::{GameProfile, Settings};
 use crate::optimizer::ApplyCtx;
-use crate::process::{descendant_pids, find_game_pids};
+use crate::process::{descendant_pids, descendant_pids_in, find_game_pids, find_game_pids_in};
 use crate::registry_map::all_optimizers;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
+use sysinfo::System;
 
 /// Session represents an active optimization session with applied tiers and their undo blobs.
 #[derive(Debug, Clone)]
@@ -234,6 +235,167 @@ impl Session {
 
         // Re-resolve background PIDs
         let background_pids = find_game_pids(&settings.background_processes);
+
+        // Build ApplyCtx with current PIDs
+        let ctx = ApplyCtx {
+            game_pids: all_game_pids,
+            background_pids,
+            profile,
+            settings,
+        };
+
+        // Pid-based tier IDs that participate in enforce
+        const ENFORCE_TIERS: &[&str] = &[
+            "cpu_priority",
+            "cpu_ecoqos",
+            "cpu_affinity",
+            "cpu_priority_bg",
+            "cpu_ecoqos_bg",
+            "sys_suspend_bg",
+        ];
+
+        // Game-side tiers that surface errors on protected PIDs
+        const GAME_SIDE_TIERS: &[&str] = &["cpu_priority", "cpu_ecoqos", "cpu_affinity"];
+
+        let mut tiers_with_new_entries = Vec::new();
+
+        // Get all optimizers
+        let optimizers = all_optimizers();
+
+        // First pass: collect changes (index, tier_id, merged_undo) to avoid borrow conflicts
+        struct PendingChange {
+            index: usize,
+            tier_id: String,
+            merged_undo: Value,
+        }
+        let mut pending_changes = Vec::new();
+
+        for (i, (tier_id, old_undo)) in self.applied.iter().enumerate() {
+
+            // Skip non-enforce tiers
+            if !ENFORCE_TIERS.contains(&tier_id.as_str()) {
+                continue;
+            }
+
+            // Find the optimizer
+            let optimizer = match optimizers.iter().find(|o| o.id() == tier_id) {
+                Some(o) => o,
+                None => continue, // Unknown tier, skip silently
+            };
+
+            // Skip unsupported optimizers
+            if !optimizer.is_supported() {
+                continue;
+            }
+
+            // Apply optimizer with current PIDs
+            let new_undo = match optimizer.apply(&ctx) {
+                Ok(undo) => undo,
+                Err(e) => {
+                    // Game-side tiers: surface the error (protected PID = Err from apply)
+                    // Background-side tiers: log and continue (they skip protected internally)
+                    let is_game_side = GAME_SIDE_TIERS.contains(&tier_id.as_str());
+                    if is_game_side {
+                        return Err(anyhow::anyhow!(
+                            "game-side tier '{}' failed during enforce: {}",
+                            tier_id,
+                            e
+                        ));
+                    } else {
+                        eprintln!("warning: optimizer '{}' failed during enforce: {}", tier_id, e);
+                        continue;
+                    }
+                }
+            };
+
+            // Extract existing PIDs from old undo blob
+            let existing_pids: HashSet<u32> = old_undo
+                .get("entries")
+                .and_then(|e| e.as_array())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|entry| entry.get("pid").and_then(|v| v.as_u64()))
+                        .map(|pid| pid as u32)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            // Extract new entries from new undo, filtering out PIDs that already exist
+            let new_entries = new_undo
+                .get("entries")
+                .and_then(|e| e.as_array())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|entry| {
+                            entry
+                                .get("pid")
+                                .and_then(|v| v.as_u64())
+                                .map(|pid| !existing_pids.contains(&(pid as u32)))
+                                .unwrap_or(false)
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+
+            // If no new entries, skip this tier
+            if new_entries.is_empty() {
+                continue;
+            }
+
+            // Merge: old entries + new entries
+            let mut merged_entries = Vec::new();
+
+            // Add all old entries first (preserving order and original undo data)
+            if let Some(old_entries) = old_undo.get("entries").and_then(|e| e.as_array()) {
+                merged_entries.extend(old_entries.iter().cloned());
+            }
+
+            // Add new entries
+            merged_entries.extend(new_entries);
+
+            // Create merged undo blob
+            let merged_undo = serde_json::json!({ "entries": merged_entries });
+
+            pending_changes.push(PendingChange {
+                index: i,
+                tier_id: tier_id.clone(),
+                merged_undo,
+            });
+        }
+
+        // Second pass: apply all changes
+        for change in pending_changes {
+            self.applied[change.index].1 = change.merged_undo;
+            tiers_with_new_entries.push(change.tier_id);
+        }
+
+        Ok(tiers_with_new_entries)
+    }
+
+    /// Re-apply pid-based tiers for newly spawned game/background PIDs,
+    /// using the provided System instance (which should already be refreshed).
+    ///
+    /// This is a variant of `enforce` that reuses a System instance for
+    /// process detection, avoiding the overhead of creating a new System each poll.
+    ///
+    /// See `enforce` for detailed semantics.
+    pub fn enforce_with_system(
+        &mut self,
+        profile: &GameProfile,
+        settings: &Settings,
+        system: &System,
+    ) -> Result<Vec<String>> {
+        // Re-resolve game PIDs using shared system
+        let game_pids = find_game_pids_in(system, &profile.exes);
+        let descendant = descendant_pids_in(system, &game_pids);
+        let mut all_game_pids = game_pids;
+        all_game_pids.extend(descendant);
+
+        // Re-resolve background PIDs using shared system
+        let background_pids = find_game_pids_in(system, &settings.background_processes);
 
         // Build ApplyCtx with current PIDs
         let ctx = ApplyCtx {
