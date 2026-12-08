@@ -115,6 +115,13 @@ fn cmd_status() -> Result<()> {
     // Try to query daemon first
     match send_command("status") {
         Ok(response) => {
+            // Check if daemon returned an error (ok: false)
+            if response.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                let error_msg = response.get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown error");
+                return Err(anyhow::anyhow!("daemon error: {}", error_msg));
+            }
             println!("daemon: connected");
             if let Some(tiers) = response.get("applied_tiers").and_then(|v| v.as_array()) {
                 for tier in tiers {
@@ -142,6 +149,14 @@ fn cmd_killswitch() -> Result<()> {
     let response = send_command("killswitch")
         .context("daemon not running (named pipe not found) — start gameboost-daemon first")?;
 
+    // Check if daemon returned an error (ok: false)
+    if response.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let error_msg = response.get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown error");
+        return Err(anyhow::anyhow!("daemon error: {}", error_msg));
+    }
+
     // Print response JSON pretty
     let json_str = serde_json::to_string_pretty(&response)?;
     println!("{}", json_str);
@@ -151,6 +166,7 @@ fn cmd_killswitch() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn killswitch_subcommand_parses() {
@@ -174,5 +190,44 @@ mod tests {
     fn revert_subcommand_parses() {
         let cli = Cli::parse_from(["gameboostctl", "revert"]);
         assert!(matches!(cli.command, Commands::Revert));
+    }
+
+    /// Helper to check if a response indicates success (ok: true)
+    fn response_ok(response: &serde_json::Value) -> Result<(), String> {
+        if response.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            Ok(())
+        } else {
+            let error_msg = response.get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error");
+            Err(error_msg.to_string())
+        }
+    }
+
+    #[test]
+    fn response_ok_returns_ok_for_success_payload() {
+        let response = json!({ "ok": true, "applied_tiers": [] });
+        assert!(response_ok(&response).is_ok());
+    }
+
+    #[test]
+    fn response_ok_returns_err_for_failure_payload() {
+        let response = json!({ "ok": false, "error": "verification failed" });
+        let err = response_ok(&response).unwrap_err();
+        assert_eq!(err, "verification failed");
+    }
+
+    #[test]
+    fn response_ok_returns_err_for_missing_ok_field() {
+        let response = json!({ "applied_tiers": [] });
+        let err = response_ok(&response).unwrap_err();
+        assert_eq!(err, "unknown error");
+    }
+
+    #[test]
+    fn response_ok_returns_err_for_ok_false_without_error_field() {
+        let response = json!({ "ok": false });
+        let err = response_ok(&response).unwrap_err();
+        assert_eq!(err, "unknown error");
     }
 }

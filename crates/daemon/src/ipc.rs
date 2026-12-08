@@ -31,7 +31,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject};
 use windows::core::{PCWSTR, PWSTR};
@@ -39,6 +39,25 @@ use windows::core::{PCWSTR, PWSTR};
 const PIPE_NAME: &str = r"\\.\pipe\gameboost-daemon";
 const PIPE_BUFFER_SIZE: u32 = 4096;
 const IPC_TIMEOUT_MS: u32 = 3000; // 3-second timeout for client operations
+
+/// Wrapper to make HANDLE Send-safe for thread transfer.
+/// Safety: HANDLE is a raw pointer wrapper (*mut c_void) which doesn't implement Send in windows-rs.
+/// We wrap the raw pointer in a struct with a private field and manually implement Send.
+/// We only transfer ownership to one worker thread, and the handle is closed exclusively by
+/// that worker's PipeGuard drop. No other thread accesses it.
+struct SendHandle {
+    ptr: *mut std::ffi::c_void,
+}
+unsafe impl Send for SendHandle {}
+
+impl SendHandle {
+    fn new(handle: HANDLE) -> Self {
+        Self { ptr: handle.0 }
+    }
+    fn into_handle(self) -> HANDLE {
+        HANDLE(self.ptr)
+    }
+}
 
 /// Options for configuring the IPC server (used primarily for testing)
 #[derive(Default)]
@@ -121,7 +140,7 @@ fn create_current_user_security_descriptor() -> *mut SECURITY_DESCRIPTOR {
 /// JoinHandle for the server thread. The thread will exit within ~2s after shutdown() returns true.
 pub fn spawn_server<F>(coordinator: Arc<Mutex<Coordinator>>, shutdown: F) -> thread::JoinHandle<()>
 where
-    F: Fn() -> bool + Send + 'static,
+    F: Fn() -> bool + Send + Clone + 'static,
 {
     spawn_server_with_options(PIPE_NAME, coordinator, shutdown, ServerOptions::default())
 }
@@ -134,11 +153,11 @@ pub fn spawn_server_with_options<F>(
     options: ServerOptions,
 ) -> thread::JoinHandle<()>
 where
-    F: Fn() -> bool + Send + 'static,
+    F: Fn() -> bool + Send + Clone + 'static,
 {
     let pipe_name = pipe_name.to_string();
     thread::spawn(move || {
-        // Create security descriptor for current user only
+        // Create security descriptor for current user once (freed at end of function)
         let sd_ptr = create_current_user_security_descriptor();
 
         let sa = SECURITY_ATTRIBUTES {
@@ -150,133 +169,177 @@ where
         // Convert pipe name to wide string
         let pipe_name_wide: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
 
-        // Create the named pipe (byte mode, duplex)
-        let pipe_handle = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(pipe_name_wide.as_ptr()),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                1, // max instances
-                PIPE_BUFFER_SIZE,
-                PIPE_BUFFER_SIZE,
-                0, // default timeout
-                Some(&sa as *const SECURITY_ATTRIBUTES),
-            )
-        };
-
-        // Free the security descriptor after pipe creation (kernel has copied it)
-        unsafe {
-            windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(sd_ptr as *mut std::ffi::c_void));
-        }
-
-        // Check if pipe handle is valid
-        if pipe_handle == windows::Win32::Foundation::INVALID_HANDLE_VALUE {
-            eprintln!("error: failed to create named pipe: invalid handle");
-            return;
-        }
-
-        // RAII guard for pipe handle
-        struct PipeGuard(HANDLE);
-        impl Drop for PipeGuard {
+        // RAII guard for the security descriptor
+        struct SdGuard(*mut SECURITY_DESCRIPTOR);
+        impl Drop for SdGuard {
             fn drop(&mut self) {
-                unsafe { CloseHandle(self.0) }.ok();
+                if !self.0.is_null() {
+                    unsafe {
+                        windows::Win32::Foundation::LocalFree(
+                            windows::Win32::Foundation::HLOCAL(self.0 as *mut std::ffi::c_void)
+                        );
+                    }
+                }
             }
         }
-        let _pipe_guard = PipeGuard(pipe_handle);
-
-        // Overlapped structure for async ConnectNamedPipe
-        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        // Use auto-reset event (second param = false) so it resets automatically
-        let event = unsafe { CreateEventW(None, false, false, None) };
-        let event = match event {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("error: failed to create event for overlapped I/O: {}", e);
-                return;
-            }
-        };
-        if event.is_invalid() {
-            eprintln!("error: created event is invalid");
-            return;
-        }
-        overlapped.hEvent = event;
-
-        struct EventGuard(HANDLE);
-        impl Drop for EventGuard {
-            fn drop(&mut self) {
-                unsafe { CloseHandle(self.0) }.ok();
-            }
-        }
-        let _event_guard = EventGuard(event);
-
-        // Track if we have a pending connect operation
-        let mut connect_pending = false;
+        let _sd_guard = SdGuard(sd_ptr);
 
         loop {
-            // Check shutdown flag
+            // Check shutdown flag at start of each iteration
             if shutdown() {
                 break;
             }
 
-            // If no pending connect, initiate one
-            if !connect_pending {
-                let result = unsafe { ConnectNamedPipe(pipe_handle, Some(&mut overlapped)) };
-                match result {
-                    Ok(_) => {
-                        // Connected immediately (rare)
-                        connect_pending = false;
-                        handle_client(pipe_handle, &coordinator, options.skip_verification, &shutdown);
-                        // Small delay to allow client to read response before disconnect
-                        thread::sleep(Duration::from_millis(50));
-                        unsafe { DisconnectNamedPipe(pipe_handle) }.ok();
+            // Create a fresh pipe instance for each client (unlimited instances)
+            let pipe_handle = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(pipe_name_wide.as_ptr()),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    PIPE_UNLIMITED_INSTANCES,
+                    PIPE_BUFFER_SIZE,
+                    PIPE_BUFFER_SIZE,
+                    0, // default timeout
+                    Some(&sa as *const SECURITY_ATTRIBUTES),
+                )
+            };
+
+            // Check if pipe handle is valid
+            if pipe_handle == windows::Win32::Foundation::INVALID_HANDLE_VALUE {
+                let err = unsafe { GetLastError() };
+                eprintln!("error: failed to create named pipe instance: {:?}", err);
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+
+            // Create a fresh event + OVERLAPPED for this instance
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            let event = match unsafe { CreateEventW(None, false, false, None) } {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("error: failed to create event for overlapped I/O: {}", e);
+                    unsafe { CloseHandle(pipe_handle) }.ok();
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+            if event.is_invalid() {
+                eprintln!("error: created event is invalid");
+                unsafe { CloseHandle(pipe_handle) }.ok();
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            overlapped.hEvent = event;
+
+            // RAII guard for the event
+            struct EventGuard(HANDLE);
+            impl Drop for EventGuard {
+                fn drop(&mut self) {
+                    unsafe { CloseHandle(self.0) }.ok();
+                }
+            }
+            let _event_guard = EventGuard(event);
+
+            // Initiate overlapped connect
+            let result = unsafe { ConnectNamedPipe(pipe_handle, Some(&mut overlapped)) };
+            let mut connected = false;
+            let mut connect_pending = false;
+
+            match result {
+                Ok(_) => {
+                    // Connected immediately (rare)
+                    connected = true;
+                }
+                Err(e) => {
+                    let hresult = e.code().0 as u32;
+                    let err_code = hresult & 0xFFFF;
+                    if err_code == 997 {
+                        // ERROR_IO_PENDING - async operation started
+                        connect_pending = true;
+                    } else if err_code == 535 {
+                        // ERROR_PIPE_CONNECTED - client already connected before ConnectNamedPipe
+                        connected = true;
+                    } else if err_code == 231 {
+                        // ERROR_PIPE_BUSY - shouldn't happen for fresh instance, but handle defensively
+                        eprintln!("warning: ConnectNamedPipe returned ERROR_PIPE_BUSY on fresh instance");
+                        unsafe { CloseHandle(pipe_handle) }.ok();
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    } else {
+                        eprintln!("error: ConnectNamedPipe failed: {}", e);
+                        unsafe { CloseHandle(pipe_handle) }.ok();
+                        thread::sleep(Duration::from_millis(100));
                         continue;
                     }
-                    Err(e) => {
-                        let hresult = e.code().0 as u32;
-                        // Extract Win32 error code from HRESULT (lower 16 bits)
-                        let err_code = hresult & 0xFFFF;
-                        if err_code == 997 {
-                            // ERROR_IO_PENDING - async operation started
-                            connect_pending = true;
-                        } else if err_code == 231 {
-                            // ERROR_PIPE_CONNECTED - client already connected
-                            connect_pending = false;
-                            handle_client(pipe_handle, &coordinator, options.skip_verification, &shutdown);
-                            // Small delay to allow client to read response before disconnect
-                            thread::sleep(Duration::from_millis(50));
-                            unsafe { DisconnectNamedPipe(pipe_handle) }.ok();
+                }
+            }
+
+            // Wait for connection if pending
+            if connect_pending {
+                loop {
+                    if shutdown() {
+                        unsafe { CloseHandle(pipe_handle) }.ok();
+                        return;
+                    }
+                    let wait_result = unsafe { WaitForSingleObject(event, 100) };
+                    match wait_result {
+                        WAIT_OBJECT_0 => {
+                            // Connection completed
+                            connected = true;
+                            break;
+                        }
+                        WAIT_TIMEOUT => {
+                            // Timeout - check shutdown and continue waiting
                             continue;
-                        } else {
-                            eprintln!("error: ConnectNamedPipe failed: {}", e);
-                            thread::sleep(Duration::from_millis(100));
-                            continue;
+                        }
+                        _ => {
+                            // WAIT_FAILED or other error
+                            eprintln!("error: WaitForSingleObject failed");
+                            unsafe { CloseHandle(pipe_handle) }.ok();
+                            connected = false;
+                            break;
                         }
                     }
                 }
             }
 
-            // If we have a pending connect, wait for it or shutdown
-            if connect_pending {
-                let wait_result = unsafe { WaitForSingleObject(event, 100) };
-                match wait_result {
-                    WAIT_OBJECT_0 => {
-                        // Connection completed
-                        connect_pending = false;
-                        handle_client(pipe_handle, &coordinator, options.skip_verification, &shutdown);
-                        // Small delay to allow client to read response before disconnect
-                        thread::sleep(Duration::from_millis(50));
-                        unsafe { DisconnectNamedPipe(pipe_handle) }.ok();
+            // If connected, spawn a worker thread to handle the client
+            if connected {
+                let coordinator = coordinator.clone();
+                let skip_verification = options.skip_verification;
+                let shutdown = shutdown.clone();
+
+                // Transfer ownership: forget the event guard (event is part of overlapped,
+                // which the worker doesn't use after connection) and don't close pipe_handle here
+                std::mem::forget(_event_guard);
+
+                // Wrap HANDLE in Send-safe wrapper
+                let send_handle = SendHandle::new(pipe_handle);
+
+                thread::spawn(move || {
+                    // Convert back to HANDLE in worker thread
+                    let pipe_handle = send_handle.into_handle();
+                    // Worker thread owns the connected pipe handle
+                    struct PipeGuard(HANDLE);
+                    impl Drop for PipeGuard {
+                        fn drop(&mut self) {
+                            unsafe { CloseHandle(self.0) }.ok();
+                        }
                     }
-                    WAIT_TIMEOUT => {
-                        // Timeout - check shutdown and continue
-                        continue;
-                    }
-                    _ => {
-                        // Other error (WAIT_FAILED, etc.)
-                        connect_pending = false;
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                }
+                    let _pipe_guard = PipeGuard(pipe_handle);
+
+                    handle_client(pipe_handle, &coordinator, skip_verification, &shutdown);
+
+                    // Small delay to allow client to read response before disconnect
+                    thread::sleep(Duration::from_millis(50));
+                    unsafe { DisconnectNamedPipe(pipe_handle) }.ok();
+                });
+
+                // Main loop continues immediately to create the next listening instance
+                // No busy gap - we don't wait for the worker
+            } else {
+                // Connection failed, close the handle and continue
+                unsafe { CloseHandle(pipe_handle) }.ok();
             }
         }
     })
@@ -797,21 +860,41 @@ pub fn send_command(cmd: &str) -> Result<Value> {
 pub fn send_command_to_pipe(pipe_name: &str, cmd: &str) -> Result<Value> {
     let pipe_name_wide: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
 
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(pipe_name_wide.as_ptr()),
-            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            None,
-        )
-    };
+    // Retry CreateFileW on ERROR_PIPE_BUSY (231) with WaitNamedPipeW
+    let handle = loop {
+        let result = unsafe {
+            CreateFileW(
+                PCWSTR(pipe_name_wide.as_ptr()),
+                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            )
+        };
 
-    let handle = match handle {
-        Ok(h) => h,
-        Err(e) => return Err(anyhow::anyhow!("CreateFileW failed: {}", e)),
+        match result {
+            Ok(h) => break h,
+            Err(e) => {
+                let hresult = e.code().0 as u32;
+                let err_code = hresult & 0xFFFF;
+                if err_code == 231 {
+                    // ERROR_PIPE_BUSY - all instances busy, wait and retry
+                    let waited = unsafe { WaitNamedPipeW(PCWSTR(pipe_name_wide.as_ptr()), 3000) };
+                    if !waited.as_bool() {
+                        let wait_err = unsafe { GetLastError() };
+                        return Err(anyhow::anyhow!(
+                            "CreateFileW failed with ERROR_PIPE_BUSY and WaitNamedPipeW failed: {:?}",
+                            wait_err
+                        ));
+                    }
+                    // WaitNamedPipeW succeeded, retry CreateFileW
+                    continue;
+                }
+                return Err(anyhow::anyhow!("CreateFileW failed: {}", e));
+            }
+        }
     };
 
     struct HandleGuard(HANDLE);

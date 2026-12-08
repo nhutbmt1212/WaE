@@ -1,4 +1,4 @@
-use gameboost_core::process::{descendant_pids, exe_basename, find_game_pids};
+use gameboost_core::process::{descendant_pids, exe_basename, exe_path, find_game_pids};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -101,6 +101,24 @@ fn exe_basename_returns_correct_name() {
 
     let basename = exe_basename(pid);
     assert_eq!(basename, Some("cmd.exe".to_string()));
+}
+
+#[test]
+fn exe_path_returns_own_exe_path() {
+    // Test with our own PID - this runs unelevated and requires no new deps
+    let own_pid = std::process::id();
+    let path = exe_path(own_pid);
+    assert!(path.is_some(), "exe_path should return Some for own PID");
+
+    let path = path.unwrap();
+    let own_exe = std::env::current_exe().expect("current_exe should work");
+    let path_name = path.file_name().expect("path should have file_name");
+    let own_exe_name = own_exe.file_name().expect("own_exe should have file_name");
+    assert_eq!(
+        path_name, own_exe_name,
+        "exe_path file_name should match current_exe file_name: got {:?}, expected {:?}",
+        path_name, own_exe_name
+    );
 }
 
 #[test]

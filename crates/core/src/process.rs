@@ -123,18 +123,11 @@ pub fn exe_path(pid: u32) -> Option<std::path::PathBuf> {
     }
     let _guard = HandleGuard(handle);
 
-    // First call to get required buffer size - use a small buffer
-    let mut small_buffer = [0u16; 1];
-    let size = unsafe { GetProcessImageFileNameW(handle, &mut small_buffer) };
-    if size == 0 {
-        let err = unsafe { windows::Win32::Foundation::GetLastError() };
-        if err.0 != 122 { // ERROR_INSUFFICIENT_BUFFER
-            return None;
-        }
-    }
-
-    // Allocate buffer of the required size (returned size includes null terminator)
-    let mut buffer = vec![0u16; size as usize];
+    // GetProcessImageFileNameW has no size-query mode. Use a single call with a
+    // generous fixed buffer (1024 u16 chars = 2048 bytes). Windows device paths
+    // for executables are well under this limit. The function returns the number
+    // of characters written (excluding null terminator), or 0 on failure.
+    let mut buffer = [0u16; 1024];
     let result = unsafe { GetProcessImageFileNameW(handle, &mut buffer) };
     if result == 0 {
         return None;
@@ -160,16 +153,19 @@ fn device_path_to_dos_path(device_path: &str) -> anyhow::Result<std::path::PathB
     let drives: Vec<&str> = drives_str.split('\0').filter(|s| !s.is_empty()).collect();
 
     for drive in drives {
+        // QueryDosDeviceW expects drive letter without trailing backslash (e.g., "C:" not "C:\\")
+        let drive_letter = drive.trim_end_matches('\\');
         let mut target = [0u16; 260]; // MAX_PATH
-        let drive_wide: Vec<u16> = drive.encode_utf16().chain(Some(0)).collect();
+        let drive_wide: Vec<u16> = drive_letter.encode_utf16().chain(Some(0)).collect();
         let result = unsafe {
             QueryDosDeviceW(windows::core::PCWSTR(drive_wide.as_ptr()), Some(&mut target))
         };
         if result > 0 {
-            let device_prefix = String::from_utf16_lossy(&target[..result as usize]);
+            // QueryDosDeviceW returns length including null terminator. Trim nulls.
+            let device_prefix = String::from_utf16_lossy(&target[..result as usize]).trim_end_matches('\0').to_string();
             if device_path.starts_with(&device_prefix) {
                 let rest = &device_path[device_prefix.len()..];
-                let dos_path = format!("{}{}", drive.trim_end_matches('\\'), rest);
+                let dos_path = format!("{}{}", drive_letter, rest);
                 return Ok(std::path::PathBuf::from(dos_path));
             }
         }
