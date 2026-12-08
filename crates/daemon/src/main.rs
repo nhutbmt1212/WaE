@@ -3,11 +3,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod autostart;
 mod coordinator;
 mod ipc;
 mod watchdog;
 mod watcher;
 
+use autostart::{install, uninstall};
 use coordinator::Coordinator;
 use ipc::spawn_server;
 use watchdog::run_watchdog;
@@ -44,6 +46,10 @@ enum Command {
         #[arg(long)]
         parent: u32,
     },
+    /// Install scheduled task for autostart on logon
+    InstallAutostart,
+    /// Uninstall scheduled task for autostart
+    UninstallAutostart,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -52,6 +58,14 @@ fn main() -> anyhow::Result<()> {
     // Handle watchdog subcommand
     if let Some(Command::Watchdog { session, parent }) = args.command {
         return run_watchdog(&session, parent);
+    }
+
+    // Handle autostart subcommands
+    if let Some(Command::InstallAutostart) = args.command {
+        return install();
+    }
+    if let Some(Command::UninstallAutostart) = args.command {
+        return uninstall();
     }
 
     // Main daemon mode

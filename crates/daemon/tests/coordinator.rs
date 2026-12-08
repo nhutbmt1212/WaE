@@ -157,7 +157,7 @@ fn run_poll_loop_shutdown_after_two_iterations_no_panic_no_session_file() {
     let config_path = make_test_config(dir.path(), "nonexistent_game.exe");
     let session_path = dir.path().join("session.json");
 
-    let mut coordinator = Coordinator::new(config_path, session_path.clone());
+    let coordinator = Coordinator::new(config_path, session_path.clone());
 
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let shutdown_flag_clone = shutdown_flag.clone();
