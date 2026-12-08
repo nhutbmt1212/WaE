@@ -222,25 +222,46 @@ impl Coordinator {
 
         // Now mutably borrow session
         let session = self.session.as_mut().unwrap();
-        let tiers = session.enforce_with_system(profile, &settings, system)?;
 
-        // Write-ahead: persist first, then mutate state (session already mutated by enforce_with_system)
+        // Clone the session for rollback on write failure
+        let old_session = session.clone();
+
+        let tiers = match session.enforce_with_system(profile, &settings, system) {
+            Ok(t) => t,
+            Err(e) => {
+                // Restore session state on enforce failure
+                *session = old_session;
+                return Err(e);
+            }
+        };
+
+        // Write-ahead: persist first
         let json = session.to_json();
         let content = serde_json::to_string_pretty(&json)?;
-        std::fs::write(&self.session_path, content)?;
+        if let Err(e) = std::fs::write(&self.session_path, content) {
+            // On write failure, restore session state
+            *session = old_session;
+            return Err(e.into());
+        }
 
         Ok(PollOutcome::Enforced(tiers))
     }
 
     /// Revert the current session and clean up.
-    /// Write-ahead: writes session file first (empty), then updates in-memory state.
+    /// Write-ahead: deletes session file first, then updates in-memory state.
+    /// If file deletion fails, logs error and returns Err WITHOUT clearing memory
+    /// (so the next poll retries the revert; revert_all is idempotent).
     fn revert_session(&mut self) -> anyhow::Result<PollOutcome> {
         let session = self.session.as_mut().unwrap();
         let failures = session.revert_all();
 
-        // Write-ahead: delete file first, then mutate state
-        let _ = fs::remove_file(&self.session_path);
+        // Write-ahead: delete file first
+        if let Err(e) = fs::remove_file(&self.session_path) {
+            eprintln!("warning: failed to delete session file: {}", e);
+            return Err(e.into());
+        }
 
+        // Only clear memory after successful file deletion
         self.session = None;
         self.current_profile = None;
 
