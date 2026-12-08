@@ -2,6 +2,8 @@ use crate::optimizer::{ApplyCtx, Optimizer};
 use crate::reg::{delete_value, read_dword, write_dword};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
+use std::process::Command;
+use std::os::windows::process::CommandExt;
 use windows::Win32::Foundation::{BOOL, WIN32_ERROR};
 use windows::Win32::System::Power::{
     PowerEnumerate, PowerGetActiveScheme, PowerSetActiveScheme, ACCESS_SCHEME,
@@ -63,6 +65,14 @@ fn string_to_guid(s: &str) -> Result<GUID> {
             data4_part8,
         ],
     })
+}
+
+/// Parse the GUID of a newly created power scheme from `powercfg -duplicatescheme` stdout.
+/// Extracts the first GUID-shaped (36-char hex+hyphens) match, locale-agnostic.
+pub fn parse_created_scheme_guid(stdout: &str) -> Option<String> {
+    // GUID regex: 8-4-4-4-12 hex chars (36 chars total with hyphens)
+    let guid_regex = regex::Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}").ok()?;
+    guid_regex.find(stdout).map(|m| m.as_str().to_lowercase())
 }
 
 /// Check if Ultimate Performance power scheme exists
@@ -183,22 +193,49 @@ impl Optimizer for PowerPlanOptimizer {
     }
 
     fn is_supported(&self) -> bool {
-        ultimate_performance_exists()
+        // Self-healing: we can create the scheme if missing, so always supported on Windows
+        true
     }
 
     fn apply(&self, _ctx: &ApplyCtx) -> Result<Value> {
-        if !self.is_supported() {
-            bail!("Ultimate Performance power scheme not available on this system");
-        }
-
         // Get current active scheme for undo
         let old_guid = get_active_scheme()?;
         let old_guid_str = guid_to_string(&old_guid);
 
-        // Set Ultimate Performance scheme
+        let mut created_scheme = false;
+        let mut created_guid: Option<String> = None;
+
+        // Check if Ultimate Performance exists; if not, create it
+        if !ultimate_performance_exists() {
+            // Run powercfg -duplicatescheme with CREATE_NO_WINDOW
+            let output = Command::new("powercfg")
+                .args(["-duplicatescheme", "e9a42b02-d5df-448d-aa00-03f14749eb61"])
+                .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                .output()
+                .context("Failed to spawn powercfg -duplicatescheme")?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!("powercfg -duplicatescheme failed: {}", stderr.trim());
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(guid) = parse_created_scheme_guid(&stdout) {
+                created_guid = Some(guid);
+                created_scheme = true;
+            } else {
+                bail!("powercfg -duplicatescheme succeeded but no GUID found in output: {}", stdout.trim());
+            }
+        }
+
+        // Set Ultimate Performance scheme as active
         set_active_scheme(&ULTIMATE_PERFORMANCE_GUID)?;
 
-        Ok(json!({ "old_scheme_guid": old_guid_str }))
+        Ok(json!({
+            "old_scheme_guid": old_guid_str,
+            "created_scheme": created_scheme,
+            "created_guid": created_guid,
+        }))
     }
 
     fn revert(&self, undo: &Value) -> Result<()> {
@@ -207,8 +244,38 @@ impl Optimizer for PowerPlanOptimizer {
             .and_then(|v| v.as_str())
             .context("undo blob missing old_scheme_guid")?;
 
+        let created_scheme = undo
+            .get("created_scheme")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let created_guid = undo
+            .get("created_guid")
+            .and_then(|v| v.as_str());
+
+        // Restore old scheme FIRST
         let old_guid = string_to_guid(old_guid_str)?;
         set_active_scheme(&old_guid)?;
+
+        // If we created a scheme, delete it AFTER restoring (best-effort)
+        if created_scheme {
+            if let Some(guid) = created_guid {
+                let output = Command::new("powercfg")
+                    .args(["-delete", guid])
+                    .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                    .output();
+
+                // Best-effort: log failure but don't fail the revert
+                if let Err(e) = output {
+                    eprintln!("Warning: failed to spawn powercfg -delete for {}: {}", guid, e);
+                } else if let Ok(out) = output {
+                    if !out.status.success() {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        eprintln!("Warning: powercfg -delete {} failed (non-fatal): {}", guid, stderr.trim());
+                    }
+                }
+            }
+        }
 
         Ok(())
     }

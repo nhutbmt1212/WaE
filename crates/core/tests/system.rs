@@ -1,6 +1,6 @@
 use gameboost_core::config::{GameProfile, Settings};
 use gameboost_core::optimizer::{ApplyCtx, Optimizer};
-use gameboost_core::optimizers::system::{PowerPlanOptimizer, RegistryTweakOptimizer, TimerResolutionOptimizer, ultimate_performance_exists};
+use gameboost_core::optimizers::system::{PowerPlanOptimizer, RegistryTweakOptimizer, TimerResolutionOptimizer};
 use gameboost_core::reg::read_dword;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -150,10 +150,10 @@ fn registry_tweaks_unelevated_asserts_is_supported_gate() {
 }
 
 #[test]
-fn power_plan_is_supported_returns_true_if_ultimate_exists() {
+fn power_plan_is_supported_returns_true_self_healing() {
     let optimizer = PowerPlanOptimizer;
-    // is_supported() should exactly match the scheme enumeration check
-    assert_eq!(optimizer.is_supported(), ultimate_performance_exists());
+    // is_supported() should now always return true (self-healing: can create scheme if missing)
+    assert!(optimizer.is_supported(), "is_supported should be true with self-healing");
 }
 
 #[test]
@@ -218,6 +218,131 @@ fn power_plan_unelevated_asserts_is_supported_gate() {
     // is_supported should return false if Ultimate Performance doesn't exist
     // but should not fail due to elevation (elevation is checked at apply time)
     let _ = optimizer.is_supported();
+}
+
+#[test]
+fn parse_created_scheme_guid_extracts_guid_from_output() {
+    use gameboost_core::optimizers::system::parse_created_scheme_guid;
+
+    // English output format
+    let input = "Power Scheme GUID: 11111111-2222-3333-4444-555555555555 (Ultimate Performance)";
+    let result = parse_created_scheme_guid(input);
+    assert_eq!(result, Some("11111111-2222-3333-4444-555555555555".to_string()));
+
+    // Localized-text variant (e.g., Vietnamese "Mã GUID SCHEMA")
+    let input_localized = "Mã GUID SCHEMA: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee (Hiệu Năng Cao Nhất)";
+    let result = parse_created_scheme_guid(input_localized);
+    assert_eq!(result, Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string()));
+}
+
+#[test]
+fn parse_created_scheme_guid_returns_none_on_garbage() {
+    use gameboost_core::optimizers::system::parse_created_scheme_guid;
+
+    let input = "không có gì ở đây";
+    let result = parse_created_scheme_guid(input);
+    assert_eq!(result, None);
+
+    let input2 = "Power Scheme GUID: invalid-guid-here";
+    let result = parse_created_scheme_guid(input2);
+    assert_eq!(result, None);
+
+    let input3 = "";
+    let result = parse_created_scheme_guid(input3);
+    assert_eq!(result, None);
+}
+
+#[test]
+#[ignore = "requires elevation (power scheme creation + mutation)"]
+fn power_plan_apply_creates_scheme_when_missing() {
+    use gameboost_core::optimizers::system::PowerPlanOptimizer;
+    use gameboost_core::optimizer::{ApplyCtx, Optimizer};
+    use gameboost_core::config::{GameProfile, Settings};
+    use std::collections::BTreeMap;
+
+    // This test requires elevation to mutate power schemes
+    fn is_elevated() -> bool {
+        unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
+    }
+    assert!(is_elevated(), "Test must run elevated (run as administrator)");
+
+    // If Ultimate Performance already exists, we can't test the "missing" path safely.
+    // But we can verify the apply/revert cycle works end-to-end on this machine.
+    let profile = GameProfile {
+        name: "test".to_string(),
+        exes: vec!["cmd.exe".to_string()],
+        enabled_tiers: std::collections::BTreeSet::new(),
+        tier_settings: BTreeMap::new(),
+    };
+    let settings = Settings::default();
+    let ctx = ApplyCtx {
+        game_pids: vec![],
+        background_pids: vec![],
+        profile: &profile,
+        settings: &settings,
+    };
+    let optimizer = PowerPlanOptimizer;
+
+    // is_supported() should now be true (self-healing)
+    assert!(optimizer.is_supported(), "is_supported should be true after self-healing implementation");
+
+    // Get original active scheme
+    let mut original_guid_ptr = std::ptr::null_mut();
+    let result = unsafe { windows::Win32::System::Power::PowerGetActiveScheme(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, &mut original_guid_ptr) };
+    assert!(result.0 == 0, "PowerGetActiveScheme failed: {}", result.0);
+    let original_guid = unsafe { *original_guid_ptr };
+    let original_guid_str = format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        original_guid.data1, original_guid.data2, original_guid.data3,
+        original_guid.data4[0], original_guid.data4[1], original_guid.data4[2],
+        original_guid.data4[3], original_guid.data4[4], original_guid.data4[5],
+        original_guid.data4[6], original_guid.data4[7]
+    );
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(original_guid_ptr as *mut _)) };
+
+    // Apply - should succeed (create scheme if missing, then activate)
+    let undo = optimizer.apply(&ctx).expect("apply should succeed with self-healing");
+
+    // Verify undo blob has expected structure including created_scheme flag
+    assert!(undo.get("old_scheme_guid").is_some(), "undo should have old_scheme_guid");
+    assert!(undo.get("created_scheme").is_some(), "undo should have created_scheme");
+    let _created_scheme = undo.get("created_scheme").and_then(|v| v.as_bool()).expect("created_scheme should be bool");
+
+    // Verify active scheme is now Ultimate Performance
+    let mut active_guid_ptr = std::ptr::null_mut();
+    let result = unsafe { windows::Win32::System::Power::PowerGetActiveScheme(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, &mut active_guid_ptr) };
+    assert!(result.0 == 0, "PowerGetActiveScheme after apply failed: {}", result.0);
+    let active_guid = unsafe { *active_guid_ptr };
+    let active_guid_str = format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        active_guid.data1, active_guid.data2, active_guid.data3,
+        active_guid.data4[0], active_guid.data4[1], active_guid.data4[2],
+        active_guid.data4[3], active_guid.data4[4], active_guid.data4[5],
+        active_guid.data4[6], active_guid.data4[7]
+    );
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(active_guid_ptr as *mut _)) };
+
+    const ULTIMATE_PERFORMANCE_GUID_STR: &str = "e9a42b02-d5df-448d-aa00-03f14749eb61";
+    assert_eq!(active_guid_str.to_lowercase(), ULTIMATE_PERFORMANCE_GUID_STR, "Active scheme should be Ultimate Performance");
+
+    // Revert - should restore original scheme
+    optimizer.revert(&undo).expect("revert should succeed");
+
+    // Verify active scheme is restored
+    let mut restored_guid_ptr = std::ptr::null_mut();
+    let result = unsafe { windows::Win32::System::Power::PowerGetActiveScheme(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, &mut restored_guid_ptr) };
+    assert!(result.0 == 0, "PowerGetActiveScheme after revert failed: {}", result.0);
+    let restored_guid = unsafe { *restored_guid_ptr };
+    let restored_guid_str = format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        restored_guid.data1, restored_guid.data2, restored_guid.data3,
+        restored_guid.data4[0], restored_guid.data4[1], restored_guid.data4[2],
+        restored_guid.data4[3], restored_guid.data4[4], restored_guid.data4[5],
+        restored_guid.data4[6], restored_guid.data4[7]
+    );
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(restored_guid_ptr as *mut _)) };
+
+    assert_eq!(restored_guid_str.to_lowercase(), original_guid_str.to_lowercase(), "Original scheme should be restored");
 }
 
 #[test]
