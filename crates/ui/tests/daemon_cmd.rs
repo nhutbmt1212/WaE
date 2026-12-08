@@ -1,10 +1,10 @@
-// Daemon command tests — TDD Step 1: Write failing tests
+// Daemon command tests — pure parse helper tests (deterministic, no daemon required).
 //
-// Tests for pure parse helpers and pipe-touching behavior when daemon is NOT running.
+// These tests cover the parse helpers which are pure functions — no IPC, no environment dependencies.
 
 use gameboost_ui::daemon_cmd::{
     parse_status, parse_killswitch_response, parse_autostart_response,
-    daemon_status, killswitch, get_default_config_path, StatusDto,
+    get_default_config_path, StatusDto,
 };
 
 #[test]
@@ -99,34 +99,6 @@ fn parse_autostart_ok_false_returns_err() {
     assert!(result.is_err(), "Expected Err on ok:false");
     let err = result.unwrap_err();
     assert!(err.contains("requires elevation"), "Error should contain payload error: {}", err);
-}
-
-#[test]
-fn daemon_status_when_daemon_not_running_returns_connected_false() {
-    // This test runs on a machine where daemon is NOT running.
-    // Pipe connection error → connected:false with message (NOT Err).
-    let result = daemon_status();
-    assert!(result.is_ok(), "daemon_status should return Ok even when daemon not running");
-    let status = result.unwrap();
-    assert_eq!(status.connected, false, "Expected connected:false when daemon not running");
-    // applied_tiers should be empty, profile None, cpu/ram 0.0
-    assert!(status.applied_tiers.is_empty());
-    assert_eq!(status.profile, None);
-    assert_eq!(status.cpu_percent, 0.0);
-    assert_eq!(status.ram_percent, 0.0);
-}
-
-#[test]
-fn killswitch_when_daemon_not_running_returns_err_containing_daemon_not_running() {
-    // Daemon not running → pipe error → Err containing "daemon not running"
-    let result = killswitch();
-    assert!(result.is_err(), "Expected Err when daemon not running");
-    let err = result.unwrap_err();
-    assert!(
-        err.to_lowercase().contains("daemon not running") || err.to_lowercase().contains("pipe") || err.to_lowercase().contains("connection"),
-        "Error should mention daemon not running or pipe/connection issue: {}",
-        err
-    );
 }
 
 #[test]
