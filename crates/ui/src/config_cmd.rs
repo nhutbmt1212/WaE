@@ -1,0 +1,163 @@
+//! Config CRUD commands — pure logic functions testable without Tauri.
+
+use gameboost_core::config::{Config, GameProfile};
+use gameboost_core::registry_map::all_optimizers;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// DTO for config serialization — same as Config since GameProfile already carries exes.
+pub type ConfigDto = Config;
+
+/// Get all valid tier IDs from the optimizer registry.
+fn valid_tier_ids() -> BTreeSet<String> {
+    all_optimizers()
+        .into_iter()
+        .map(|o| o.id().to_string())
+        .collect()
+}
+
+/// Load config from path, returning ConfigDto (== Config).
+pub fn get_config_dto(path: &str) -> Result<ConfigDto, String> {
+    let path = Path::new(path);
+    Config::load(path).map_err(|e| e.to_string())
+}
+
+/// Save ConfigDto to path, round-tripping through Config to preserve unseen fields.
+pub fn save_config_dto(path: &str, config: ConfigDto) -> Result<(), String> {
+    let path = Path::new(path);
+    config.save(path).map_err(|e| e.to_string())
+}
+
+/// Add a game to config from exe path.
+/// Name = exe basename without extension; exes = [basename.to_lowercase()].
+/// Rejects if a game with that exe basename already exists.
+pub fn add_game_in_config(config: &mut Config, exe_path: &str) -> Result<String, String> {
+    let path = Path::new(exe_path);
+    let file_name = path.file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("invalid exe path")?;
+    let basename = file_name.trim_end_matches(".exe").trim_end_matches(".EXE");
+    let name = basename.to_lowercase();
+    let exe_lower = format!("{}.exe", name);
+
+    // Check for duplicate exe in any game
+    for game in &config.games {
+        if game.exes.iter().any(|e| e.eq_ignore_ascii_case(&exe_lower)) {
+            return Err(format!("game with exe '{}' already exists", exe_lower));
+        }
+    }
+
+    let profile = GameProfile {
+        name: name.clone(),
+        exes: vec![exe_lower],
+        enabled_tiers: BTreeSet::new(),
+        tier_settings: BTreeMap::new(),
+    };
+    config.games.push(profile);
+    Ok(name)
+}
+
+/// Remove a game from config by name.
+pub fn remove_game_in_config(config: &mut Config, name: &str) -> Result<ConfigDto, String> {
+    let pos = config.games.iter().position(|g| g.name == name)
+        .ok_or_else(|| format!("game '{}' not found", name))?;
+    config.games.remove(pos);
+    Ok(config.clone())
+}
+
+/// Set game tiers and optional reserved_cores for cpu_affinity.
+/// Validates every tier ID against registry.
+/// reserved_cores: Some(list) -> set tier_settings["cpu_affinity"]["reserved_cores"] = list
+///                 Some(empty) -> remove cpu_affinity key from tier_settings
+///                 None -> leave tier_settings untouched
+pub fn set_game_tiers_in_config(
+    config: &mut Config,
+    name: &str,
+    tiers: Vec<String>,
+    reserved_cores: Option<Vec<usize>>,
+) -> Result<ConfigDto, String> {
+    let valid_ids = valid_tier_ids();
+
+    // Validate all tier IDs
+    for tier in &tiers {
+        if !valid_ids.contains(tier) {
+            return Err(format!("unknown tier id: {}", tier));
+        }
+    }
+
+    let game = config.games.iter_mut()
+        .find(|g| g.name == name)
+        .ok_or_else(|| format!("game '{}' not found", name))?;
+
+    game.enabled_tiers = tiers.into_iter().collect();
+
+    match reserved_cores {
+        Some(list) if list.is_empty() => {
+            // Empty list -> remove cpu_affinity key
+            game.tier_settings.remove("cpu_affinity");
+        }
+        Some(list) => {
+            // Non-empty list -> set reserved_cores
+            let mut map = Map::new();
+            map.insert("reserved_cores".to_string(), Value::Array(
+                list.into_iter().map(|v| Value::Number(v.into())).collect()
+            ));
+            game.tier_settings.insert("cpu_affinity".to_string(), Value::Object(map));
+        }
+        None => {
+            // None -> leave tier_settings untouched
+        }
+    }
+
+    Ok(config.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    // Tests are in tests/config_cmd.rs
+}
+
+/// Tauri command: get config from path.
+#[tauri::command]
+pub fn get_config(path: String) -> Result<ConfigDto, String> {
+    get_config_dto(&path)
+}
+
+/// Tauri command: save config to path.
+#[tauri::command]
+pub fn save_config(path: String, config: ConfigDto) -> Result<(), String> {
+    save_config_dto(&path, config)
+}
+
+/// Tauri command: add game from exe path.
+#[tauri::command]
+pub fn add_game(path: String, exe_path: String) -> Result<ConfigDto, String> {
+    let mut config = get_config_dto(&path)?;
+    add_game_in_config(&mut config, &exe_path)?;
+    save_config_dto(&path, config.clone())?;
+    Ok(config)
+}
+
+/// Tauri command: remove game by name.
+#[tauri::command]
+pub fn remove_game(path: String, name: String) -> Result<ConfigDto, String> {
+    let mut config = get_config_dto(&path)?;
+    let dto = remove_game_in_config(&mut config, &name)?;
+    save_config_dto(&path, config.clone())?;
+    Ok(dto)
+}
+
+/// Tauri command: set game tiers and optional reserved_cores.
+#[tauri::command]
+pub fn set_game_tiers(
+    path: String,
+    name: String,
+    tiers: Vec<String>,
+    reserved_cores: Option<Vec<usize>>,
+) -> Result<ConfigDto, String> {
+    let mut config = get_config_dto(&path)?;
+    let dto = set_game_tiers_in_config(&mut config, &name, tiers, reserved_cores)?;
+    save_config_dto(&path, config.clone())?;
+    Ok(dto)
+}

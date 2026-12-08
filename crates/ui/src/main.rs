@@ -5,11 +5,20 @@ use tauri::{
     Manager, WindowEvent,
 };
 
+mod config_cmd;
+
 static KILL_SWITCH_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            config_cmd::get_config,
+            config_cmd::save_config,
+            config_cmd::add_game,
+            config_cmd::remove_game,
+            config_cmd::set_game_tiers,
+        ])
         .setup(|app| {
             let handle = app.handle();
 
