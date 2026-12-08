@@ -65,6 +65,55 @@ impl Coordinator {
         self.current_profile.as_deref()
     }
 
+    /// Returns the list of applied tier IDs if a session is active.
+    pub fn applied_tiers(&self) -> Vec<String> {
+        self.session
+            .as_ref()
+            .map(|s| s.applied_tiers().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Kill-switch: revert all optimizations, delete session file, and kill watchdog.
+    ///
+    /// This implements the same "delete file before killing watchdog" ordering as
+    /// the daemon's own Reverted path (Ruling 4). The operation is idempotent:
+    /// if no session is active, returns Ok with empty failures.
+    pub fn killswitch(&mut self) -> anyhow::Result<Vec<(String, String)>> {
+        // If no session, nothing to do
+        if self.session.is_none() {
+            return Ok(Vec::new());
+        }
+
+        // Get failures from revert_all
+        let session = self.session.as_mut().unwrap();
+        let failures = session.revert_all();
+
+        // Write-ahead: delete file FIRST (Ruling 4)
+        match fs::remove_file(&self.session_path) {
+            Ok(()) => {
+                // File deleted successfully - proceed to kill watchdog
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // File already gone (e.g., watchdog deleted it) - treat as success
+                eprintln!("info: session file already deleted (likely by watchdog), treating killswitch as success");
+            }
+            Err(e) => {
+                // Other error (locked, permission, etc.) - log, keep memory, don't kill watchdog
+                eprintln!("warning: failed to delete session file during killswitch: {}", e);
+                return Err(e.into());
+            }
+        }
+
+        // THEN kill the watchdog child (after file deletion)
+        self.kill_watchdog();
+
+        // Only clear memory after successful file deletion (or NotFound)
+        self.session = None;
+        self.current_profile = None;
+
+        Ok(failures)
+    }
+
     /// Restore from a session file on boot.
     ///
     /// If a session file exists, deserializes it, reverts all applied tiers.

@@ -1,13 +1,15 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 mod coordinator;
+mod ipc;
 mod watchdog;
 mod watcher;
 
 use coordinator::Coordinator;
+use ipc::spawn_server;
 use watchdog::run_watchdog;
 use watcher::run_poll_loop;
 
@@ -68,7 +70,7 @@ fn main() -> anyhow::Result<()> {
     })
     .expect("failed to set Ctrl-C handler");
 
-    let mut coordinator = Coordinator::new(config_path, session_path);
+    let coordinator = Coordinator::new(config_path, session_path);
 
     // Boot restore: revert any leftover session from previous run
     match coordinator.boot_restore() {
@@ -81,9 +83,26 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Run poll loop
+    // Wrap coordinator in Arc<Mutex> for sharing with IPC server
+    let coordinator = Arc::new(Mutex::new(coordinator));
+
+    // Spawn IPC server thread
+    let shutdown_flag_ipc = shutdown_flag.clone();
+    let ipc_coordinator = coordinator.clone();
+    let ipc_handle = spawn_server(ipc_coordinator, move || {
+        shutdown_flag_ipc.load(Ordering::SeqCst)
+    });
+
+    // Run poll loop (need to extract coordinator from Arc<Mutex>)
     let shutdown_fn = move || shutdown_flag.load(Ordering::SeqCst);
-    run_poll_loop(&mut coordinator, interval, shutdown_fn)?;
+    {
+        let mut coord_guard = coordinator.lock().unwrap();
+        run_poll_loop(&mut coord_guard, interval, shutdown_fn)?;
+    }
+
+    // Signal IPC server to shutdown and wait for it (with timeout)
+    eprintln!("info: waiting for IPC server to shut down...");
+    let _ = ipc_handle.join();
 
     eprintln!("info: daemon shutting down");
     Ok(())

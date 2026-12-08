@@ -103,3 +103,83 @@ pub fn exe_basename(pid: u32) -> Option<String> {
         .and_then(|n| n.to_str())
         .map(|s| s.to_string())
 }
+
+/// Returns the full executable path for the given PID, if available.
+/// Uses Windows APIs to get the path and converts from device path to DOS path.
+#[cfg(windows)]
+pub fn exe_path(pid: u32) -> Option<std::path::PathBuf> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::System::ProcessStatus::GetProcessImageFileNameW;
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) };
+    let handle = handle.ok()?;
+
+    struct HandleGuard(windows::Win32::Foundation::HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) }.ok();
+        }
+    }
+    let _guard = HandleGuard(handle);
+
+    // First call to get required buffer size - use a small buffer
+    let mut small_buffer = [0u16; 1];
+    let size = unsafe { GetProcessImageFileNameW(handle, &mut small_buffer) };
+    if size == 0 {
+        let err = unsafe { windows::Win32::Foundation::GetLastError() };
+        if err.0 != 122 { // ERROR_INSUFFICIENT_BUFFER
+            return None;
+        }
+    }
+
+    // Allocate buffer of the required size (returned size includes null terminator)
+    let mut buffer = vec![0u16; size as usize];
+    let result = unsafe { GetProcessImageFileNameW(handle, &mut buffer) };
+    if result == 0 {
+        return None;
+    }
+
+    // Convert from device path to DOS path
+    let device_path = String::from_utf16_lossy(&buffer[..result as usize]);
+    device_path_to_dos_path(&device_path).ok()
+}
+
+/// Convert a Windows device path to a DOS path
+#[cfg(windows)]
+fn device_path_to_dos_path(device_path: &str) -> anyhow::Result<std::path::PathBuf> {
+    use windows::Win32::Storage::FileSystem::{GetLogicalDriveStringsW, QueryDosDeviceW};
+
+    let mut buffer = [0u16; 4096];
+    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buffer)) };
+    if len == 0 {
+        return Err(anyhow::anyhow!("GetLogicalDriveStringsW failed"));
+    }
+
+    let drives_str = String::from_utf16_lossy(&buffer[..len as usize]);
+    let drives: Vec<&str> = drives_str.split('\0').filter(|s| !s.is_empty()).collect();
+
+    for drive in drives {
+        let mut target = [0u16; 260]; // MAX_PATH
+        let drive_wide: Vec<u16> = drive.encode_utf16().chain(Some(0)).collect();
+        let result = unsafe {
+            QueryDosDeviceW(windows::core::PCWSTR(drive_wide.as_ptr()), Some(&mut target))
+        };
+        if result > 0 {
+            let device_prefix = String::from_utf16_lossy(&target[..result as usize]);
+            if device_path.starts_with(&device_prefix) {
+                let rest = &device_path[device_prefix.len()..];
+                let dos_path = format!("{}{}", drive.trim_end_matches('\\'), rest);
+                return Ok(std::path::PathBuf::from(dos_path));
+            }
+        }
+    }
+
+    Err(anyhow::anyhow!("no matching drive found"))
+}
+
+/// Returns the full executable path for the given PID (stub for non-Windows).
+#[cfg(not(windows))]
+pub fn exe_path(_pid: u32) -> Option<std::path::PathBuf> {
+    None
+}

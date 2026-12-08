@@ -10,3 +10,5 @@ pub mod reg;
 pub mod optimizers;
 pub mod registry_map;
 pub mod session;
+
+pub use process::{exe_basename, exe_path};
