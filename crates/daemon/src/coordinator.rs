@@ -73,11 +73,58 @@ impl Coordinator {
             .unwrap_or_default()
     }
 
+    /// Kill-switch preparation phase: revert all optimizations and take watchdog handle.
+    ///
+    /// Returns (failures, watchdog_child, session_path) if session exists, or (empty_vec, None, None) if no session.
+    /// Does NOT delete session file or kill watchdog - caller must do that after releasing lock.
+    /// This allows the caller to release the mutex before doing slow I/O operations.
+    pub fn killswitch_prepare(&mut self) -> (Vec<(String, String)>, Option<std::process::Child>, Option<PathBuf>) {
+        // If no session, nothing to do
+        if self.session.is_none() {
+            return (Vec::new(), None, None);
+        }
+
+        // Get failures from revert_all
+        let session = self.session.as_mut().unwrap();
+        let failures = session.revert_all();
+
+        // Take the watchdog child (we'll kill it after releasing the lock)
+        let watchdog_child = self.watchdog_child.take();
+
+        // Return session path for file deletion
+        let session_path = Some(self.session_path.clone());
+
+        // Note: We do NOT clear session/current_profile here - that happens in killswitch_commit
+        // after the caller successfully deletes the session file.
+
+        (failures, watchdog_child, session_path)
+    }
+
+    /// Kill-switch commit phase: delete session file, kill watchdog, clear memory.
+    ///
+    /// Caller must have successfully deleted the session file before calling this.
+    /// Takes the watchdog child returned from killswitch_prepare and kills it.
+    pub fn killswitch_commit(&mut self, watchdog_child: Option<std::process::Child>) {
+        // Kill the watchdog child (after file deletion)
+        if let Some(mut child) = watchdog_child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        // Clear memory after successful file deletion
+        self.session = None;
+        self.current_profile = None;
+    }
+
     /// Kill-switch: revert all optimizations, delete session file, and kill watchdog.
     ///
     /// This implements the same "delete file before killing watchdog" ordering as
     /// the daemon's own Reverted path (Ruling 4). The operation is idempotent:
     /// if no session is active, returns Ok with empty failures.
+    ///
+    /// NOTE: This holds the lock for the entire operation. Use killswitch_prepare/commit
+    /// for lock-free operation (used by IPC handler).
+    #[allow(dead_code)]
     pub fn killswitch(&mut self) -> anyhow::Result<Vec<(String, String)>> {
         // If no session, nothing to do
         if self.session.is_none() {
@@ -336,6 +383,11 @@ impl Coordinator {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    /// Restore the watchdog child (used when killswitch file deletion fails).
+    pub fn restore_watchdog_child(&mut self, child: Option<std::process::Child>) {
+        self.watchdog_child = child;
     }
 
     /// Enforce the current session (re-apply pid-based tiers).

@@ -93,12 +93,9 @@ fn main() -> anyhow::Result<()> {
         shutdown_flag_ipc.load(Ordering::SeqCst)
     });
 
-    // Run poll loop (need to extract coordinator from Arc<Mutex>)
+    // Run poll loop (pass Arc<Mutex<Coordinator>>, lock per iteration)
     let shutdown_fn = move || shutdown_flag.load(Ordering::SeqCst);
-    {
-        let mut coord_guard = coordinator.lock().unwrap();
-        run_poll_loop(&mut coord_guard, interval, shutdown_fn)?;
-    }
+    run_poll_loop(coordinator.clone(), interval, shutdown_fn)?;
 
     // Signal IPC server to shutdown and wait for it (with timeout)
     eprintln!("info: waiting for IPC server to shut down...");

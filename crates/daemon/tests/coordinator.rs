@@ -1,10 +1,11 @@
 use gameboost_core::config::{Config, GameProfile, Settings};
-use gameboost_daemon::{Coordinator, PollOutcome, run_poll_loop};
+use gameboost_daemon::coordinator::{Coordinator, PollOutcome};
+use gameboost_daemon::watcher::run_poll_loop;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sysinfo::System;
 use tempfile::tempdir;
@@ -172,8 +173,11 @@ fn run_poll_loop_shutdown_after_two_iterations_no_panic_no_session_file() {
         shutdown_flag_clone.load(Ordering::SeqCst)
     };
 
+    // Wrap coordinator in Arc<Mutex> for run_poll_loop
+    let coordinator = Arc::new(Mutex::new(coordinator));
+
     // This should not panic even though the game exe doesn't exist
-    let result = run_poll_loop(&mut coordinator, Duration::from_millis(10), shutdown_fn);
+    let result = run_poll_loop(coordinator.clone(), Duration::from_millis(10), shutdown_fn);
     assert!(result.is_ok(), "run_poll_loop should not error: {:?}", result.err());
 
     // No session file should be created since the game never runs

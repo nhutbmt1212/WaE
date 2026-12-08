@@ -151,15 +151,12 @@ fn test_unverified_caller_rejected() {
     // Give server time to start
     thread::sleep(Duration::from_millis(100));
 
-    // This should fail because verification is on but exe_path fails for test process
+    // This should return an error response (ok: false) because verification is on but exe_path fails for test process
     let result = send_command_to_pipe(&pipe_name, "status");
-    assert!(result.is_err(), "Expected error when verification is enabled but exe_path fails");
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("closed connection") || err.contains("response"),
-        "Error should mention connection closed: {}",
-        err
-    );
+    assert!(result.is_ok(), "Expected response when verification fails, not transport error");
+    let response = result.unwrap();
+    assert_eq!(response.get("ok").and_then(|v| v.as_bool()), Some(false), "Expected ok: false");
+    assert!(response.get("error").is_some(), "Expected error field in response");
 
     // Shutdown server
     shutdown_flag.store(true, std::sync::atomic::Ordering::SeqCst);

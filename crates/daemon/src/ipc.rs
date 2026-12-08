@@ -11,29 +11,35 @@ use crate::coordinator::Coordinator;
 use anyhow::{Context, Result};
 use gameboost_core::process::exe_path;
 use serde_json::Value;
+use std::fs;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Security::{
-    InitializeSecurityDescriptor, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     ReadFile, WriteFile,
 };
-use windows::Win32::System::IO::OVERLAPPED;
+use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
-use windows::core::PCWSTR;
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject};
+use windows::core::{PCWSTR, PWSTR};
 
 const PIPE_NAME: &str = r"\\.\pipe\gameboost-daemon";
 const PIPE_BUFFER_SIZE: u32 = 4096;
+const IPC_TIMEOUT_MS: u32 = 3000; // 3-second timeout for client operations
+const SERVER_READ_TIMEOUT_MS: u32 = 5000; // 5-second timeout for server read
 
 /// Options for configuring the IPC server (used primarily for testing)
 #[derive(Default)]
@@ -42,31 +48,65 @@ pub struct ServerOptions {
     pub skip_verification: bool,
 }
 
-/// Build a security descriptor with NULL DACL (allow all) for the pipe.
-/// Caller verification in code enforces the "same user + same exe directory" policy.
-/// NULL DACL is used because Windows token filtering (UAC) can cause
-/// SID-based DACLs to reject connections from the same user.
-fn create_current_user_security_descriptor() -> Box<SECURITY_DESCRIPTOR> {
-    create_null_dacl_sd()
-}
-
-/// Fallback: create a security descriptor with NULL DACL (allow all)
-fn create_null_dacl_sd() -> Box<SECURITY_DESCRIPTOR> {
-    let mut sd = Box::new(unsafe { std::mem::zeroed::<SECURITY_DESCRIPTOR>() });
+/// Build a security descriptor with a DACL allowing only the current user.
+/// Uses the current process token to get the user SID and builds an SDDL string:
+/// "D:P(A;;GA;;;<user-sid>)" - Protected DACL, Allow Generic All for current user.
+/// Returns the raw pointer which must be freed with LocalFree after pipe creation.
+fn create_current_user_security_descriptor() -> *mut SECURITY_DESCRIPTOR {
+    // Get current process token
+    let mut token = HANDLE::default();
     unsafe {
-        let sd_ptr = sd.as_mut() as *mut SECURITY_DESCRIPTOR as *mut std::ffi::c_void;
-        let _ = InitializeSecurityDescriptor(
-            windows::Win32::Security::PSECURITY_DESCRIPTOR(sd_ptr),
-            SECURITY_DESCRIPTOR_REVISION
-        );
-        let _ = SetSecurityDescriptorDacl(
-            windows::Win32::Security::PSECURITY_DESCRIPTOR(sd_ptr),
-            true,
-            None, // NULL DACL = allow all access
-            false
-        );
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+    }.expect("OpenProcessToken failed");
+
+    // Get token user info (contains the user SID)
+    let mut token_user_size = 0u32;
+    unsafe {
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut token_user_size);
     }
-    sd
+    let mut token_user_bytes = vec![0u8; token_user_size as usize];
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(token_user_bytes.as_mut_ptr() as *mut _),
+            token_user_size,
+            &mut token_user_size,
+        )
+    }.expect("GetTokenInformation failed");
+
+    // Extract SID from TOKEN_USER
+    let token_user = unsafe { &*(token_user_bytes.as_ptr() as *const TOKEN_USER) };
+    let user_sid = token_user.User.Sid;
+
+    // Convert SID to string
+    let mut sid_string_ptr = PWSTR::null();
+    unsafe {
+        let _ = ConvertSidToStringSidW(user_sid, &mut sid_string_ptr);
+    }
+    let sid_string = unsafe { sid_string_ptr.to_string() }.expect("SID string conversion failed");
+    // Free the SID string
+    unsafe {
+        windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(sid_string_ptr.0 as *mut std::ffi::c_void));
+    }
+
+    // Build SDDL: D:P(A;;GA;;;<sid>) - Protected DACL, Allow Generic All for this SID
+    let sddl = format!("D:P(A;;GA;;;{})", sid_string);
+    let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+
+    // Convert SDDL to security descriptor
+    let mut sd_ptr = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd_ptr,
+            None,
+        )
+    }.expect("ConvertStringSecurityDescriptorToSecurityDescriptorW failed");
+
+    // Return the pointer - caller must free with LocalFree after pipe creation
+    sd_ptr.0 as *mut SECURITY_DESCRIPTOR
 }
 
 /// Spawns the named pipe IPC server thread.
@@ -100,11 +140,11 @@ where
     let pipe_name = pipe_name.to_string();
     thread::spawn(move || {
         // Create security descriptor for current user only
-        let sd = create_current_user_security_descriptor();
+        let sd_ptr = create_current_user_security_descriptor();
 
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.as_ref() as *const _ as *mut _,
+            lpSecurityDescriptor: sd_ptr as *mut _,
             bInheritHandle: false.into(),
         };
 
@@ -124,6 +164,11 @@ where
                 Some(&sa as *const SECURITY_ATTRIBUTES),
             )
         };
+
+        // Free the security descriptor after pipe creation (kernel has copied it)
+        unsafe {
+            windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(sd_ptr as *mut std::ffi::c_void));
+        }
 
         // Check if pipe handle is valid
         if pipe_handle == windows::Win32::Foundation::INVALID_HANDLE_VALUE {
@@ -182,6 +227,8 @@ where
                         // Connected immediately (rare)
                         connect_pending = false;
                         handle_client(pipe_handle, &coordinator, options.skip_verification);
+                        // Small delay to allow client to read response before disconnect
+                        thread::sleep(Duration::from_millis(50));
                         unsafe { DisconnectNamedPipe(pipe_handle) }.ok();
                         continue;
                     }
@@ -196,6 +243,8 @@ where
                             // ERROR_PIPE_CONNECTED - client already connected
                             connect_pending = false;
                             handle_client(pipe_handle, &coordinator, options.skip_verification);
+                            // Small delay to allow client to read response before disconnect
+                            thread::sleep(Duration::from_millis(50));
                             unsafe { DisconnectNamedPipe(pipe_handle) }.ok();
                             continue;
                         } else {
@@ -215,6 +264,8 @@ where
                         // Connection completed
                         connect_pending = false;
                         handle_client(pipe_handle, &coordinator, options.skip_verification);
+                        // Small delay to allow client to read response before disconnect
+                        thread::sleep(Duration::from_millis(50));
                         unsafe { DisconnectNamedPipe(pipe_handle) }.ok();
                     }
                     WAIT_TIMEOUT => {
@@ -248,6 +299,7 @@ fn handle_client(pipe_handle: HANDLE, coordinator: &Arc<Mutex<Coordinator>>, ski
             Ok(path) => path,
             Err(e) => {
                 eprintln!("warning: failed to get client exe path for pid {}: {}", client_pid, e);
+                send_error_response(pipe_handle, "verification failed: cannot get client exe path");
                 return;
             }
         };
@@ -257,6 +309,7 @@ fn handle_client(pipe_handle: HANDLE, coordinator: &Arc<Mutex<Coordinator>>, ski
             Ok(path) => path,
             Err(e) => {
                 eprintln!("warning: failed to get current exe path: {}", e);
+                send_error_response(pipe_handle, "verification failed: cannot get server exe path");
                 return;
             }
         };
@@ -269,10 +322,11 @@ fn handle_client(pipe_handle: HANDLE, coordinator: &Arc<Mutex<Coordinator>>, ski
                 "warning: caller verification failed: client exe dir {:?} != our exe dir {:?}",
                 client_dir, our_dir
             );
+            send_error_response(pipe_handle, "verification failed: client exe not in same directory");
             return;
         }
     } else {
-        eprintln!("debug: Skipping caller verification (GAMEBOOST_IPC_SKIP_VERIFY=1)");
+        // Skip verification (used for testing only)
     }
 
     // Read request (JSON line)
@@ -323,25 +377,73 @@ fn handle_status(coordinator: &Arc<Mutex<Coordinator>>) -> Value {
 
 /// Handle killswitch command
 fn handle_killswitch(coordinator: &Arc<Mutex<Coordinator>>) -> Value {
-    let mut coord = coordinator.lock().unwrap();
-    // Call the killswitch method on coordinator
-    match coord.killswitch() {
-        Ok(failures) => {
+    // Phase 1: Prepare killswitch (revert_all, take watchdog, get session_path) - hold lock briefly
+    let (failures, watchdog_child, session_path) = {
+        let mut coord = coordinator.lock().unwrap();
+        coord.killswitch_prepare()
+    };
+
+    // If no session, return early
+    if failures.is_empty() && watchdog_child.is_none() && session_path.is_none() {
+        return serde_json::json!({
+            "ok": true,
+            "action": "reverted",
+            "failures": []
+        });
+    }
+
+    // Phase 2: Delete session file (without holding lock)
+    let file_delete_result = if let Some(path) = session_path {
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("info: session file already deleted (likely by watchdog), treating killswitch as success");
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("warning: failed to delete session file during killswitch: {}", e);
+                Err(e)
+            }
+        }
+    } else {
+        Ok(())
+    };
+
+    // Phase 3: Commit killswitch (kill watchdog, clear memory) - hold lock briefly
+    {
+        let mut coord = coordinator.lock().unwrap();
+        // If file deletion failed, we should not kill watchdog or clear memory
+        // In that case, we need to restore the watchdog child and return error
+        if let Err(e) = file_delete_result {
+            // Restore watchdog child (put it back)
+            coord.restore_watchdog_child(watchdog_child);
+            // Note: session is already reverted, but we keep it in memory for retry
             let failures_json: Vec<Value> = failures
                 .into_iter()
                 .map(|(tier, err)| serde_json::json!({ "tier": tier, "error": err }))
                 .collect();
-            serde_json::json!({
-                "ok": true,
+            return serde_json::json!({
+                "ok": false,
+                "error": e.to_string(),
                 "action": "reverted",
                 "failures": failures_json
-            })
+            });
         }
-        Err(e) => serde_json::json!({
-            "ok": false,
-            "error": e.to_string()
-        }),
+
+        // File deletion succeeded - commit the killswitch
+        coord.killswitch_commit(watchdog_child);
     }
+
+    // Success
+    let failures_json: Vec<Value> = failures
+        .into_iter()
+        .map(|(tier, err)| serde_json::json!({ "tier": tier, "error": err }))
+        .collect();
+    serde_json::json!({
+        "ok": true,
+        "action": "reverted",
+        "failures": failures_json
+    })
 }
 
 /// Send an error response
@@ -353,29 +455,68 @@ fn send_error_response(pipe_handle: HANDLE, error: &str) {
     let _ = write_json_line(pipe_handle, &response);
 }
 
-/// Read a JSON line from the pipe
+/// Read a JSON line from the pipe with timeout (used by server)
 fn read_json_line(pipe_handle: HANDLE) -> Result<Option<Value>> {
     let mut buffer = Vec::with_capacity(4096);
     let mut temp_buf = [0u8; 1024];
 
+    // Create event for overlapped I/O
+    let event = unsafe { CreateEventW(None, true, false, None) }?;
+    if event.is_invalid() {
+        return Err(anyhow::anyhow!("CreateEventW failed"));
+    }
+    struct EventGuard(HANDLE);
+    impl Drop for EventGuard {
+        fn drop(&mut self) { unsafe { CloseHandle(self.0) }.ok(); }
+    }
+    let _event_guard = EventGuard(event);
+
     loop {
+        let mut overlapped = OVERLAPPED {
+            Internal: 0,
+            InternalHigh: 0,
+            Anonymous: windows::Win32::System::IO::OVERLAPPED_0 {
+                Anonymous: windows::Win32::System::IO::OVERLAPPED_0_0 {
+                    Offset: 0,
+                    OffsetHigh: 0,
+                },
+            },
+            hEvent: event,
+        };
+
         let mut bytes_read: u32 = 0;
         let result = unsafe {
             ReadFile(
                 pipe_handle,
                 Some(&mut temp_buf),
                 Some(&mut bytes_read),
-                None,
+                Some(&mut overlapped),
             )
         };
 
-        if result.is_err() {
-            let err = unsafe { GetLastError() };
-            // ERROR_BROKEN_PIPE (109) or ERROR_PIPE_NOT_CONNECTED (233) = client disconnected
-            if err.0 == 109 || err.0 == 233 {
-                return Ok(None);
+        if let Err(e) = result {
+            let hresult = e.code().0 as u32;
+            let err_code = hresult & 0xFFFF;
+            if err_code == 997 { // ERROR_IO_PENDING
+                match unsafe { WaitForSingleObject(event, SERVER_READ_TIMEOUT_MS) } {
+                    WAIT_OBJECT_0 => {
+                        let mut actual_read: u32 = 0;
+                        unsafe { GetOverlappedResult(pipe_handle, &overlapped, &mut actual_read, false) }?;
+                        if actual_read == 0 {
+                            return Ok(None);
+                        }
+                        bytes_read = actual_read;
+                    }
+                    WAIT_TIMEOUT => return Err(anyhow::anyhow!("server read timeout after {}ms", SERVER_READ_TIMEOUT_MS)),
+                    _ => return Err(anyhow::anyhow!("WaitForSingleObject failed")),
+                }
+            } else {
+                let err = unsafe { GetLastError() };
+                if err.0 == 109 || err.0 == 233 { // ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED
+                    return Ok(None);
+                }
+                return Err(anyhow::anyhow!("ReadFile failed: {:?}", err));
             }
-            return Err(anyhow::anyhow!("ReadFile failed: {:?}", err));
         }
 
         if bytes_read == 0 {
@@ -399,7 +540,7 @@ fn read_json_line(pipe_handle: HANDLE) -> Result<Option<Value>> {
     }
 }
 
-/// Write a JSON line to the pipe
+/// Write a JSON line to the pipe (blocking, no timeout - used by server)
 fn write_json_line(pipe_handle: HANDLE, value: &Value) -> Result<()> {
     let mut line = serde_json::to_string(value)?;
     line.push('\n');
@@ -426,6 +567,160 @@ fn write_json_line(pipe_handle: HANDLE, value: &Value) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Write a JSON line to the pipe with timeout (used by client)
+fn write_json_line_with_timeout(pipe_handle: HANDLE, value: &Value) -> Result<()> {
+    let mut line = serde_json::to_string(value)?;
+    line.push('\n');
+    let bytes = line.as_bytes();
+
+    // Create event for overlapped I/O
+    let event = unsafe { CreateEventW(None, true, false, None) }?;
+    if event.is_invalid() {
+        return Err(anyhow::anyhow!("CreateEventW failed"));
+    }
+    struct EventGuard(HANDLE);
+    impl Drop for EventGuard {
+        fn drop(&mut self) { unsafe { CloseHandle(self.0) }.ok(); }
+    }
+    let _event_guard = EventGuard(event);
+
+    let mut total_written = 0;
+    while total_written < bytes.len() {
+        let mut overlapped = OVERLAPPED {
+            Internal: 0,
+            InternalHigh: 0,
+            Anonymous: windows::Win32::System::IO::OVERLAPPED_0 {
+                Anonymous: windows::Win32::System::IO::OVERLAPPED_0_0 {
+                    Offset: 0,
+                    OffsetHigh: 0,
+                },
+            },
+            hEvent: event,
+        };
+
+        let mut bytes_written: u32 = 0;
+        let result = unsafe {
+            WriteFile(
+                pipe_handle,
+                Some(&bytes[total_written..]),
+                Some(&mut bytes_written),
+                Some(&mut overlapped),
+            )
+        };
+
+        if let Err(e) = result {
+            let hresult = e.code().0 as u32;
+            let err_code = hresult & 0xFFFF;
+            if err_code == 997 { // ERROR_IO_PENDING
+                // Wait for completion with timeout
+                match unsafe { WaitForSingleObject(event, IPC_TIMEOUT_MS) } {
+                    WAIT_OBJECT_0 => {
+                        // Get actual bytes written
+                        let mut actual_written: u32 = 0;
+                        unsafe { GetOverlappedResult(pipe_handle, &overlapped, &mut actual_written, false) }?;
+                        total_written += actual_written as usize;
+                        continue;
+                    }
+                    WAIT_TIMEOUT => return Err(anyhow::anyhow!("write timeout after {}ms", IPC_TIMEOUT_MS)),
+                    _ => return Err(anyhow::anyhow!("WaitForSingleObject failed")),
+                }
+            } else {
+                let err = unsafe { GetLastError() };
+                return Err(anyhow::anyhow!("WriteFile failed: {:?}", err));
+            }
+        }
+
+        total_written += bytes_written as usize;
+    }
+
+    Ok(())
+}
+
+/// Read a JSON line from the pipe with timeout (used by client)
+fn read_json_line_with_timeout(pipe_handle: HANDLE) -> Result<Option<Value>> {
+    let mut buffer = Vec::with_capacity(4096);
+    let mut temp_buf = [0u8; 1024];
+
+    // Create event for overlapped I/O
+    let event = unsafe { CreateEventW(None, true, false, None) }?;
+    if event.is_invalid() {
+        return Err(anyhow::anyhow!("CreateEventW failed"));
+    }
+    struct EventGuard(HANDLE);
+    impl Drop for EventGuard {
+        fn drop(&mut self) { unsafe { CloseHandle(self.0) }.ok(); }
+    }
+    let _event_guard = EventGuard(event);
+
+    loop {
+        let mut overlapped = OVERLAPPED {
+            Internal: 0,
+            InternalHigh: 0,
+            Anonymous: windows::Win32::System::IO::OVERLAPPED_0 {
+                Anonymous: windows::Win32::System::IO::OVERLAPPED_0_0 {
+                    Offset: 0,
+                    OffsetHigh: 0,
+                },
+            },
+            hEvent: event,
+        };
+
+        let mut bytes_read: u32 = 0;
+        let result = unsafe {
+            ReadFile(
+                pipe_handle,
+                Some(&mut temp_buf),
+                Some(&mut bytes_read),
+                Some(&mut overlapped),
+            )
+        };
+
+        if let Err(e) = result {
+            let hresult = e.code().0 as u32;
+            let err_code = hresult & 0xFFFF;
+            if err_code == 997 { // ERROR_IO_PENDING
+                match unsafe { WaitForSingleObject(event, IPC_TIMEOUT_MS) } {
+                    WAIT_OBJECT_0 => {
+                        let mut actual_read: u32 = 0;
+                        unsafe { GetOverlappedResult(pipe_handle, &overlapped, &mut actual_read, false) }?;
+                        if actual_read == 0 {
+                            return Ok(None);
+                        }
+                        bytes_read = actual_read;
+                    }
+                    WAIT_TIMEOUT => return Err(anyhow::anyhow!("read timeout after {}ms", IPC_TIMEOUT_MS)),
+                    _ => return Err(anyhow::anyhow!("WaitForSingleObject failed")),
+                }
+            } else {
+                let err = unsafe { GetLastError() };
+                if err.0 == 109 || err.0 == 233 { // ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED
+                    return Ok(None);
+                }
+                return Err(anyhow::anyhow!("ReadFile failed: {:?}", err));
+            }
+        }
+
+        if bytes_read == 0 {
+            return Ok(None);
+        }
+
+        buffer.extend_from_slice(&temp_buf[..bytes_read as usize]);
+
+        // Check for newline
+        if let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&buffer[..newline_pos]).to_string();
+            buffer.drain(..=newline_pos);
+            let value: Value = serde_json::from_str(&line).context("malformed JSON")?;
+            return Ok(Some(value));
+        }
+
+        // Prevent unbounded growth
+        if buffer.len() > 65536 {
+            return Err(anyhow::anyhow!("request too large"));
+        }
+    }
 }
 
 /// Get the executable path for a given process ID using core crate helper
@@ -469,12 +764,12 @@ pub fn send_command_to_pipe(pipe_name: &str, cmd: &str) -> Result<Value> {
     }
     let _guard = HandleGuard(handle);
 
-    // Write request
+    // Write request with timeout
     let request = serde_json::json!({ "cmd": cmd });
-    write_json_line(handle, &request)?;
+    write_json_line_with_timeout(handle, &request)?;
 
-    // Read response
-    let response = match read_json_line(handle)? {
+    // Read response with timeout
+    let response = match read_json_line_with_timeout(handle)? {
         Some(r) => r,
         None => return Err(anyhow::anyhow!("server closed connection without response")),
     };
