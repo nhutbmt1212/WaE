@@ -1,0 +1,230 @@
+use gameboost_core::config::Config;
+use gameboost_core::session::Session;
+use gameboost_core::process::find_game_pids;
+use std::fs;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+/// Outcome of a single poll iteration.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PollOutcome {
+    /// No game running, no session active.
+    Idle,
+    /// A game was detected and a new session was started.
+    Started(String),
+    /// An existing session was enforced (re-applied to new PIDs).
+    Enforced(Vec<String>),
+    /// A session was reverted and cleaned up.
+    Reverted(Vec<(String, String)>),
+}
+
+/// Coordinator manages the game optimization session lifecycle.
+pub struct Coordinator {
+    config_path: PathBuf,
+    session_path: PathBuf,
+    config: Config,
+    config_mtime: Option<SystemTime>,
+    session: Option<Session>,
+    current_profile: Option<String>,
+}
+
+impl Coordinator {
+    /// Create a new Coordinator with the given config and session file paths.
+    pub fn new(config_path: PathBuf, session_path: PathBuf) -> Self {
+        let config = Config::load(&config_path).unwrap_or_else(|_| Config::default());
+        let config_mtime = fs::metadata(&config_path).ok().and_then(|m| m.modified().ok());
+
+        Self {
+            config_path,
+            session_path,
+            config,
+            config_mtime,
+            session: None,
+            current_profile: None,
+        }
+    }
+
+    /// Restore from a session file on boot.
+    ///
+    /// If a session file exists, deserializes it, reverts all applied tiers,
+    /// deletes the session file, and returns the number of tiers reverted.
+    /// If the file doesn't exist, returns Ok(0).
+    /// If the file is corrupt, deletes it and returns Ok(0).
+    pub fn boot_restore(&self) -> anyhow::Result<usize> {
+        if !self.session_path.exists() {
+            return Ok(0);
+        }
+
+        let content = match fs::read_to_string(&self.session_path) {
+            Ok(c) => c,
+            Err(_) => {
+                // If we can't read, try to delete and return 0
+                let _ = fs::remove_file(&self.session_path);
+                return Ok(0);
+            }
+        };
+
+        let session_json: serde_json::Value = match serde_json::from_str(&content) {
+            Ok(v) => v,
+            Err(_) => {
+                // Corrupt JSON - delete file and return 0
+                let _ = fs::remove_file(&self.session_path);
+                return Ok(0);
+            }
+        };
+
+        let mut session = match Session::from_json(&session_json) {
+            Ok(s) => s,
+            Err(_) => {
+                // Failed to deserialize session - delete file and return 0
+                let _ = fs::remove_file(&self.session_path);
+                return Ok(0);
+            }
+        };
+
+        let applied_count = session.applied_tiers().len();
+        let failures = session.revert_all();
+        let reverted_count = applied_count - failures.len();
+
+        // Delete session file after successful revert
+        let _ = fs::remove_file(&self.session_path);
+
+        Ok(reverted_count)
+    }
+
+    /// Perform a single poll iteration.
+    ///
+    /// Checks for config reload, detects game state transitions, and manages sessions.
+    pub fn poll_once(&mut self) -> anyhow::Result<PollOutcome> {
+        // Check config reload
+        self.maybe_reload_config()?;
+
+        // Find the first enabled profile with a running game
+        let (_profile_name, game_running) = self.find_running_game();
+
+        match (self.session.as_ref(), game_running) {
+            (None, Some(profile_name)) => {
+                // Transition: no session -> game running
+                self.start_session(profile_name)
+            }
+            (Some(_), Some(profile_name)) => {
+                // Session exists, game still running (possibly same or different profile)
+                if self.current_profile.as_ref() == Some(&profile_name) {
+                    // Same profile - enforce
+                    self.enforce_session()
+                } else {
+                    // Different profile - revert old, start new
+                    self.revert_session()?;
+                    self.start_session(profile_name)
+                }
+            }
+            (Some(_), None) => {
+                // Transition: game running -> no game
+                self.revert_session()
+            }
+            (None, None) => {
+                // No session, no game
+                Ok(PollOutcome::Idle)
+            }
+        }
+    }
+
+    /// Check if config file has been modified and reload if needed.
+    fn maybe_reload_config(&mut self) -> anyhow::Result<()> {
+        let metadata = match fs::metadata(&self.config_path) {
+            Ok(m) => m,
+            Err(_) => return Ok(()), // Can't stat, keep current config
+        };
+
+        let mtime = match metadata.modified() {
+            Ok(t) => t,
+            Err(_) => return Ok(()), // Can't get mtime, keep current config
+        };
+
+        if self.config_mtime == Some(mtime) {
+            return Ok(()); // Not modified
+        }
+
+        // Try to load new config
+        match Config::load(&self.config_path) {
+            Ok(new_config) => {
+                self.config = new_config;
+                self.config_mtime = Some(mtime);
+                eprintln!("info: config reloaded from {:?}", self.config_path);
+            }
+            Err(e) => {
+                // Log error but keep old config
+                eprintln!("warning: failed to reload config: {}", e);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Find the first enabled profile that has a running game process.
+    fn find_running_game(&self) -> (Option<String>, Option<String>) {
+        for profile in &self.config.games {
+            let pids = find_game_pids(&profile.exes);
+            if !pids.is_empty() {
+                return (Some(profile.name.clone()), Some(profile.name.clone()));
+            }
+        }
+        (None, None)
+    }
+
+    /// Start a new session for the given profile.
+    fn start_session(&mut self, profile_name: String) -> anyhow::Result<PollOutcome> {
+        let profile = self
+            .config
+            .games
+            .iter()
+            .find(|p| p.name == profile_name)
+            .ok_or_else(|| anyhow::anyhow!("profile not found: {}", profile_name))?;
+
+        let session = Session::start(profile, &self.config.settings)?;
+        let json = session.to_json();
+        let content = serde_json::to_string_pretty(&json)?;
+        std::fs::write(&self.session_path, content)?;
+
+        self.session = Some(session);
+        self.current_profile = Some(profile_name.clone());
+
+        Ok(PollOutcome::Started(profile_name))
+    }
+
+    /// Enforce the current session (re-apply pid-based tiers).
+    fn enforce_session(&mut self) -> anyhow::Result<PollOutcome> {
+        // Get the profile first (immutable borrow of self)
+        let profile_name = self.current_profile.as_ref().unwrap().clone();
+        let profile = self
+            .config
+            .games
+            .iter()
+            .find(|p| p.name == profile_name)
+            .unwrap();
+        let settings = self.config.settings.clone();
+
+        // Now mutably borrow session
+        let session = self.session.as_mut().unwrap();
+        let tiers = session.enforce(profile, &settings)?;
+
+        // Write session file (need to drop mutable borrow first)
+        let json = session.to_json();
+        let content = serde_json::to_string_pretty(&json)?;
+        std::fs::write(&self.session_path, content)?;
+
+        Ok(PollOutcome::Enforced(tiers))
+    }
+
+    /// Revert the current session and clean up.
+    fn revert_session(&mut self) -> anyhow::Result<PollOutcome> {
+        let session = self.session.as_mut().unwrap();
+        let failures = session.revert_all();
+        let _ = fs::remove_file(&self.session_path);
+
+        self.session = None;
+        self.current_profile = None;
+
+        Ok(PollOutcome::Reverted(failures))
+    }
+}

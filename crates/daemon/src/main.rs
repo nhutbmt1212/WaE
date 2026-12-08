@@ -1,0 +1,63 @@
+use clap::Parser;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+mod coordinator;
+mod watcher;
+
+use coordinator::Coordinator;
+use watcher::run_poll_loop;
+
+#[derive(Parser, Debug)]
+#[command(name = "gameboost-daemon", version, about = "GameBoost daemon - watches for games and applies optimizations")]
+struct Args {
+    /// Path to config file
+    #[arg(long, default_value = "config.toml")]
+    config: PathBuf,
+
+    /// Path to session file
+    #[arg(long, default_value = "session.json")]
+    session: PathBuf,
+
+    /// Poll interval in seconds
+    #[arg(long, default_value = "1")]
+    interval: u64,
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+
+    let config_path = args.config;
+    let session_path = args.session;
+    let interval = std::time::Duration::from_secs(args.interval);
+
+    // Set up Ctrl-C handler
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let shutdown_flag_clone = shutdown_flag.clone();
+
+    ctrlc::set_handler(move || {
+        shutdown_flag_clone.store(true, Ordering::SeqCst);
+    })
+    .expect("failed to set Ctrl-C handler");
+
+    let mut coordinator = Coordinator::new(config_path, session_path);
+
+    // Boot restore: revert any leftover session from previous run
+    match coordinator.boot_restore() {
+        Ok(count) if count > 0 => {
+            eprintln!("info: boot restore reverted {} tiers", count);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("warning: boot restore failed: {}", e);
+        }
+    }
+
+    // Run poll loop
+    let shutdown_fn = move || shutdown_flag.load(Ordering::SeqCst);
+    run_poll_loop(&mut coordinator, interval, shutdown_fn)?;
+
+    eprintln!("info: daemon shutting down");
+    Ok(())
+}
