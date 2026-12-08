@@ -395,17 +395,8 @@
 
     async function handleAddGame() {
         try {
-            if (!window.__TAURI__ || !window.__TAURI__.dialog || !window.__TAURI__.dialog.open) {
-                showError('Không mở được hộp thoại chọn file (dialog API chưa sẵn sàng). Thử khởi động lại app.');
-                return;
-            }
-            // Use tauri-plugin-dialog to open file picker
-            const filePath = await window.__TAURI__.dialog.open({
-                title: 'Chọn file thực thi game (.exe)',
-                filters: [{ name: 'Executable', extensions: ['exe'] }],
-                multiple: false,
-                directory: false
-            });
+            // File picker runs on the Rust side (pick_game_exe) — no JS plugin API dependency.
+            const filePath = await invoke('pick_game_exe');
 
             if (!filePath) return; // User cancelled
 
@@ -413,8 +404,9 @@
             await invoke('add_game', { path: configPath, exe_path: filePath });
             await refreshGamesList();
         } catch (error) {
-            if (error && !error.includes('cancelled') && !error.includes('Canceled')) {
-                alert(`Thêm game thất bại: ${error}`);
+            const msg = String(error);
+            if (!msg.includes('cancelled') && !msg.includes('Canceled')) {
+                alert(`Thêm game thất bại: ${msg}`);
             }
         }
     }

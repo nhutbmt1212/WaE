@@ -19,6 +19,7 @@ fn main() {
             config_cmd::remove_game,
             config_cmd::set_game_tiers,
             config_cmd::list_tiers,
+            config_cmd::pick_game_exe,
             daemon_cmd::daemon_status,
             daemon_cmd::killswitch,
             daemon_cmd::start_daemon,

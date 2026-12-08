@@ -192,3 +192,22 @@ pub fn set_game_tiers(
 pub fn list_tiers() -> Vec<TierInfo> {
     list_tiers_dto()
 }
+
+/// Tauri command: open a native file picker for a game .exe.
+/// Runs the dialog from Rust so the frontend doesn't depend on the plugin's
+/// injected JS API (window.__TAURI__.dialog was unreliable in the static build).
+/// Returns None when the user cancels.
+#[tauri::command]
+pub fn pick_game_exe(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    app.dialog()
+        .file()
+        .add_filter("Executable", &["exe"])
+        .pick_file(move |file_path| {
+            let s = file_path.map(|p| p.to_string());
+            let _ = tx.send(s);
+        });
+    // Sync command — runs on the command thread pool, blocking here is fine.
+    rx.recv().map_err(|e| format!("dialog channel error: {e}"))
+}
