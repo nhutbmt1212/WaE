@@ -4,11 +4,16 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_FAILED};
 #[cfg(windows)]
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
 
 /// Run the watchdog: wait for parent process to die, then revert session if file exists.
+///
+/// Errors are non-fatal by design: file read/parse/deserialize failures are logged
+/// and the function exits clean; revert failures are logged and the function continues;
+/// file delete failures are logged and the function exits clean. The watchdog's job
+/// is best-effort cleanup; it never panics or returns an error that would crash the process.
 pub fn run_watchdog(session_path: &Path, parent_pid: u32) -> Result<()> {
     // Try to open the parent process with SYNCHRONIZE access
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) };
@@ -20,7 +25,12 @@ pub fn run_watchdog(session_path: &Path, parent_pid: u32) -> Result<()> {
             let result = unsafe { WaitForSingleObject(handle, INFINITE) };
             // WaitForSingleObject returns WAIT_OBJECT_0 (0) on success
             if result != WAIT_EVENT(0) {
-                // Unexpected result, but continue to session check
+                // Unexpected result (e.g., WAIT_FAILED) - log and continue to session check
+                if result == WAIT_FAILED {
+                    eprintln!("warning: WaitForSingleObject failed with WAIT_FAILED, proceeding to session check");
+                } else {
+                    eprintln!("warning: WaitForSingleObject returned unexpected value: {:?}, proceeding to session check", result);
+                }
             }
         }
         Err(_) => {

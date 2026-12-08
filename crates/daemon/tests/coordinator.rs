@@ -254,3 +254,53 @@ fn poll_once_lifecycle_started_enforced_reverted() {
     // Session file should be deleted
     assert!(!session_path.exists(), "session file should be deleted after Reverted");
 }
+
+#[test]
+fn revert_session_notfound_treats_as_success_clears_memory() {
+    // Test that if the session file is deleted behind the coordinator's back
+    // (e.g., by the watchdog), revert_session treats it as success, clears memory,
+    // and kills the watchdog.
+    let dir = tempdir().unwrap();
+    let config_path = make_test_config(dir.path(), "cmd.exe");
+    let session_path = dir.path().join("session.json");
+
+    // Spawn a real cmd.exe process
+    let guard = spawn_test_cmd();
+    let pid = guard.0.id();
+    assert!(wait_for_pid(pid, Duration::from_secs(10)), "pid {pid} not found");
+
+    let mut coordinator = Coordinator::new(config_path, session_path.clone());
+    let mut system = System::new_all();
+
+    // Start session
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    let outcome = coordinator.poll_once(&system).unwrap();
+    assert!(matches!(outcome, PollOutcome::Started(_)));
+
+    // Session file should exist
+    assert!(session_path.exists(), "session file should exist after Started");
+
+    // Delete session file behind coordinator's back (simulating watchdog cleanup)
+    fs::remove_file(&session_path).expect("failed to delete session file");
+    assert!(!session_path.exists(), "session file should be gone");
+
+    // Kill the process
+    drop(guard);
+    std::thread::sleep(Duration::from_millis(500));
+
+    // Third poll: game gone -> Reverted
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    let outcome = coordinator.poll_once(&system).unwrap();
+
+    // Should succeed (NotFound treated as success)
+    match outcome {
+        PollOutcome::Reverted(failures) => {
+            assert!(failures.is_empty(), "expected no revert failures, got {:?}", failures);
+        }
+        _ => panic!("expected Reverted (NotFound treated as success), got {:?}", outcome),
+    }
+
+    // Coordinator memory should be cleared
+    assert!(!coordinator.has_active_session(), "session should be None after revert");
+    assert!(coordinator.current_profile().is_none(), "current_profile should be None after revert");
+}

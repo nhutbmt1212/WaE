@@ -53,6 +53,18 @@ impl Coordinator {
         }
     }
 
+    /// Returns true if the coordinator currently has an active session.
+    #[allow(dead_code)]
+    pub fn has_active_session(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Returns the current profile name if a session is active.
+    #[allow(dead_code)]
+    pub fn current_profile(&self) -> Option<&str> {
+        self.current_profile.as_deref()
+    }
+
     /// Restore from a session file on boot.
     ///
     /// If a session file exists, deserializes it, reverts all applied tiers.
@@ -325,22 +337,37 @@ impl Coordinator {
     /// Write-ahead: deletes session file first, then kills watchdog, then updates in-memory state.
     /// Per Ruling 4: session file must be deleted BEFORE killing the watchdog child,
     /// so the watchdog never reverts a cleanly-reverted session.
-    /// If file deletion fails, logs error and returns Err WITHOUT clearing memory
-    /// (so the next poll retries the revert; revert_all is idempotent).
+    ///
+    /// Error handling: if file deletion fails with NotFound, treat as success (watchdog already
+    /// deleted it); clear memory, kill watchdog, return Ok. If file deletion fails with other
+    /// errors (locked, permission), log + return Err + KEEP memory (retry next poll) + DO NOT
+    /// kill watchdog; the session file still exists, so the watchdog remains a valid safety
+    /// net if the daemon crashes. Double-revert is benign: `revert_all` on an already-reverted
+    /// session is a no-op (successful reverts are removed from `applied`).
     fn revert_session(&mut self) -> anyhow::Result<PollOutcome> {
         let session = self.session.as_mut().unwrap();
         let failures = session.revert_all();
 
         // Write-ahead: delete file FIRST (Ruling 4)
-        if let Err(e) = fs::remove_file(&self.session_path) {
-            eprintln!("warning: failed to delete session file: {}", e);
-            return Err(e.into());
+        match fs::remove_file(&self.session_path) {
+            Ok(()) => {
+                // File deleted successfully - proceed to kill watchdog
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // File already gone (e.g., watchdog deleted it) - treat as success
+                eprintln!("info: session file already deleted (likely by watchdog), treating revert as success");
+            }
+            Err(e) => {
+                // Other error (locked, permission, etc.) - log, keep memory, don't kill watchdog
+                eprintln!("warning: failed to delete session file: {}", e);
+                return Err(e.into());
+            }
         }
 
         // THEN kill the watchdog child (after file deletion)
         self.kill_watchdog();
 
-        // Only clear memory after successful file deletion
+        // Only clear memory after successful file deletion (or NotFound)
         self.session = None;
         self.current_profile = None;
 

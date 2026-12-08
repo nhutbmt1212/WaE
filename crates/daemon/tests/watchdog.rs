@@ -27,15 +27,13 @@ fn spawn_test_cmd() -> ChildGuard {
 }
 
 fn current_exe_path() -> PathBuf {
-    // The test binary is in target/debug/build/gameboost-daemon/<hash>/out/
-    // The main binary is in target/debug/
-    let current = std::env::current_exe().expect("current_exe should work");
-    let mut path = current;
-    // Go up: out/ -> <hash>/ -> build/ -> gameboost-daemon/ -> debug/
-    for _ in 0..5 {
-        path = path.parent().expect("should have parent").to_path_buf();
-    }
-    path.join("gameboost-daemon.exe")
+    // Cargo sets CARGO_BIN_EXE_<bin-name> for integration tests of the same package.
+    // The bin name in Cargo.toml is "gameboost-daemon" (dashes preserved).
+    let bin_path = std::env::var("CARGO_BIN_EXE_gameboost-daemon")
+        .expect("CARGO_BIN_EXE_gameboost-daemon not set; are you running via cargo test?");
+    let path = PathBuf::from(bin_path);
+    assert!(path.exists(), "binary not found at CARGO_BIN_EXE path: {:?}", path);
+    path
 }
 
 /// Test (a): run_watchdog with parent pid = the test's own pid, run in a thread with 1s timeout
