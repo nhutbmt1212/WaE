@@ -10,11 +10,14 @@ use sysinfo::{ProcessesToUpdate, System};
 /// Errors from `poll_once` are logged to stderr and the loop continues.
 ///
 /// Locks the coordinator mutex only for each poll_once call, not across the entire loop.
+///
+/// Returns `Ok(true)` if killswitch was triggered (daemon should shut down),
+/// `Ok(false)` if shutdown() ended the loop normally (Ctrl-C or other signal).
 pub fn run_poll_loop<F>(
     coordinator: Arc<Mutex<Coordinator>>,
     interval: Duration,
     mut shutdown: F,
-) -> anyhow::Result<()>
+) -> anyhow::Result<bool>
 where
     F: FnMut() -> bool,
 {
@@ -36,10 +39,14 @@ where
                 eprintln!("error during poll: {}", e);
             }
         }
+        // Check if killswitch was triggered during poll_once
+        if coord_guard.killswitch_triggered() {
+            return Ok(true);
+        }
         // Lock released here
 
         std::thread::sleep(interval);
     }
 
-    Ok(())
+    Ok(false)
 }

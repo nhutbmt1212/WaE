@@ -33,6 +33,8 @@ pub struct Coordinator {
     watchdog_child: Option<Child>,
     /// Last time we successfully spawned a watchdog (for respawn throttling)
     last_watchdog_spawn: Option<Instant>,
+    /// True if killswitch_prepare has been called - prevents any re-apply race in poll_once
+    killswitch_triggered: bool,
 }
 
 impl Coordinator {
@@ -50,6 +52,7 @@ impl Coordinator {
             current_profile: None,
             watchdog_child: None,
             last_watchdog_spawn: None,
+            killswitch_triggered: false,
         }
     }
 
@@ -63,6 +66,12 @@ impl Coordinator {
     #[allow(dead_code)]
     pub fn current_profile(&self) -> Option<&str> {
         self.current_profile.as_deref()
+    }
+
+    /// Returns true if killswitch_prepare has been called.
+    /// Used by the poll loop to detect killswitch and exit.
+    pub fn killswitch_triggered(&self) -> bool {
+        self.killswitch_triggered
     }
 
     /// Returns the list of applied tier IDs if a session is active.
@@ -83,6 +92,9 @@ impl Coordinator {
         if self.session.is_none() {
             return (Vec::new(), None, None);
         }
+
+        // Signal that killswitch was triggered - prevents any re-apply in poll_once
+        self.killswitch_triggered = true;
 
         // Get failures from revert_all
         let session = self.session.as_mut().unwrap();
@@ -224,6 +236,11 @@ impl Coordinator {
     ///
     /// Checks for config reload, detects game state transitions, and manages sessions.
     pub fn poll_once(&mut self, system: &System) -> anyhow::Result<PollOutcome> {
+        // If killswitch was triggered, do nothing - prevents re-apply race
+        if self.killswitch_triggered {
+            return Ok(PollOutcome::Idle);
+        }
+
         // Check config reload
         self.maybe_reload_config()?;
 

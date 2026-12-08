@@ -112,8 +112,14 @@ fn main() -> anyhow::Result<()> {
     });
 
     // Run poll loop (pass Arc<Mutex<Coordinator>>, lock per iteration)
-    let shutdown_fn = move || shutdown_flag.load(Ordering::SeqCst);
-    run_poll_loop(coordinator.clone(), interval, shutdown_fn)?;
+    let shutdown_flag_for_poll = shutdown_flag.clone();
+    let shutdown_fn = move || shutdown_flag_for_poll.load(Ordering::SeqCst);
+    let killswitch_requested = run_poll_loop(coordinator.clone(), interval, shutdown_fn)?;
+
+    // If killswitch was triggered, signal shutdown to IPC thread before joining
+    if killswitch_requested {
+        shutdown_flag.store(true, Ordering::SeqCst);
+    }
 
     // Signal IPC server to shutdown and wait for it (with timeout)
     eprintln!("info: waiting for IPC server to shut down...");

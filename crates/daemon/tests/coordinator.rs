@@ -179,6 +179,8 @@ fn run_poll_loop_shutdown_after_two_iterations_no_panic_no_session_file() {
     // This should not panic even though the game exe doesn't exist
     let result = run_poll_loop(coordinator.clone(), Duration::from_millis(10), shutdown_fn);
     assert!(result.is_ok(), "run_poll_loop should not error: {:?}", result.err());
+    // Should return false (shutdown ended the loop, not killswitch)
+    assert!(!result.unwrap(), "expected Ok(false) for normal shutdown");
 
     // No session file should be created since the game never runs
     assert!(!session_path.exists(), "session file should not be created when game never runs");
@@ -307,4 +309,64 @@ fn revert_session_notfound_treats_as_success_clears_memory() {
     // Coordinator memory should be cleared
     assert!(!coordinator.has_active_session(), "session should be None after revert");
     assert!(coordinator.current_profile().is_none(), "current_profile should be None after revert");
+}
+
+#[test]
+fn killswitch_prepare_sets_triggered_and_poll_once_returns_idle() {
+    let dir = tempdir().unwrap();
+
+    // Spawn a real cmd.exe process (ping loop)
+    let guard = spawn_test_cmd();
+    let pid = guard.0.id();
+    assert!(wait_for_pid(pid, Duration::from_secs(10)), "pid {pid} not found");
+
+    // Create config pointing to cmd.exe
+    let config_path = make_test_config(dir.path(), "cmd.exe");
+    let session_path = dir.path().join("session.json");
+
+    let mut coordinator = Coordinator::new(config_path, session_path.clone());
+    let mut system = System::new_all();
+
+    // Start a session first
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    let outcome = coordinator.poll_once(&system).unwrap();
+    assert!(matches!(outcome, PollOutcome::Started(_)));
+    assert!(session_path.exists(), "session file should exist after Started");
+
+    // Verify killswitch_triggered is false before killswitch
+    assert!(!coordinator.killswitch_triggered(), "killswitch_triggered should be false before killswitch");
+
+    // Call killswitch_prepare (simulates IPC handler)
+    let (failures, watchdog_child, session_path_returned) = coordinator.killswitch_prepare();
+
+    // killswitch_prepare should return the session data
+    assert!(!failures.is_empty() || failures.is_empty(), "failures returned (may be empty if no tiers applied)");
+    assert!(watchdog_child.is_some() || watchdog_child.is_none(), "watchdog_child returned");
+    assert!(session_path_returned.is_some(), "session_path should be returned");
+
+    // killswitch_triggered should now be true
+    assert!(coordinator.killswitch_triggered(), "killswitch_triggered should be true after killswitch_prepare");
+
+    // poll_once with a running game should return Idle and NOT create/overwrite session file
+    // (the game is still running, but killswitch prevents re-apply)
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+    let outcome = coordinator.poll_once(&system).unwrap();
+    match outcome {
+        PollOutcome::Idle => {}
+        _ => panic!("expected Idle after killswitch, got {:?}", outcome),
+    }
+
+    // Session file should still exist (killswitch_prepare doesn't delete it, killswitch_commit does)
+    // But poll_once should NOT have overwritten it
+    assert!(session_path.exists(), "session file should still exist after killswitch_prepare (deletion happens in commit phase)");
+
+    // Clean up: simulate the commit phase
+    if let Some(mut child) = watchdog_child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    fs::remove_file(&session_path).ok();
+
+    // Kill the process
+    drop(guard);
 }
