@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, RunEvent, WindowEvent,
+    Manager, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState, GlobalShortcutExt};
 
@@ -137,11 +137,8 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("error building tauri app")
-        .run(|_app_handle, event| {
-            if let RunEvent::ExitRequested { api, .. } = event {
-                // Unregister all global shortcuts on exit to prevent hook leak
-                api.prevent_exit();
-                // The plugin handles cleanup on drop, but we explicitly ensure it
-            }
+        .run(|_app_handle, _event| {
+            // No ExitRequested handler — tauri-plugin-global-shortcut Drop handles unregistration on real exit
+            // Removing prevent_exit() to allow clean app shutdown (tray Exit, system shutdown)
         });
 }

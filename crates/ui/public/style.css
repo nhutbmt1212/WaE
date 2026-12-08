@@ -857,6 +857,67 @@ body {
     min-width: 0;
 }
 
+/* Error Banner */
+.error-banner {
+    position: fixed;
+    top: 80px;
+    left: var(--space-lg);
+    right: var(--space-lg);
+    max-width: 800px;
+    margin: 0 auto;
+    padding: var(--space-md) var(--space-lg);
+    background: rgba(255, 107, 107, 0.15);
+    border: 1px solid rgba(255, 107, 107, 0.4);
+    border-radius: var(--radius-md);
+    color: var(--danger);
+    font-size: 0.875rem;
+    font-weight: 500;
+    box-shadow: 0 4px 20px var(--shadow-strong);
+    z-index: 1000;
+    animation: slideDown var(--transition-normal);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-md);
+}
+
+.error-banner__message {
+    flex: 1;
+}
+
+.error-banner__dismiss {
+    background: none;
+    border: none;
+    color: var(--danger);
+    font-size: 1.25rem;
+    cursor: pointer;
+    padding: 0;
+    line-height: 1;
+    opacity: 0.7;
+    transition: opacity var(--transition-fast);
+    flex-shrink: 0;
+}
+
+.error-banner__dismiss:hover {
+    opacity: 1;
+}
+
+@keyframes slideDown {
+    from {
+        opacity: 0;
+        transform: translateY(-10px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+/* Adjust main content when error banner is visible */
+.error-banner:not(.hidden) ~ .main {
+    margin-top: 60px;
+}
+
 /* Hidden Utility */
 .hidden {
     display: none !important;

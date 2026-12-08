@@ -314,6 +314,10 @@
         } catch (error) {
             console.error('Failed to load tiers:', error);
             state.availableTiers = [];
+            const msg = isDaemonNotRunningError(error)
+                ? 'Không thể tải danh sách tier: Daemon chưa chạy. Hãy khởi động daemon trước.'
+                : `Không thể tải danh sách tier: ${error}`;
+            showError(msg);
         }
     }
 
@@ -327,6 +331,10 @@
             console.error('Failed to load games:', error);
             state.games = [];
             renderGamesList();
+            const msg = isDaemonNotRunningError(error)
+                ? 'Không thể tải danh sách game: Daemon chưa chạy. Hãy khởi động daemon trước.'
+                : `Không thể tải danh sách game: ${error}`;
+            showError(msg);
         }
     }
 
@@ -574,6 +582,10 @@
         } catch (error) {
             console.error('Failed to get autostart status:', error);
             updateAutostartToggleState();
+            const msg = isDaemonNotRunningError(error)
+                ? 'Không thể kiểm tra tự khởi động: Daemon chưa chạy. Hãy khởi động daemon trước.'
+                : `Không thể kiểm tra tự khởi động: ${error}`;
+            showError(msg);
         }
     }
 
@@ -645,6 +657,58 @@
     }
 
     // ============================================================================
+    // Error Banner
+    // ============================================================================
+    let errorBannerHideTimer = null;
+
+    function showError(message) {
+        const banner = document.getElementById('error-banner');
+        if (!banner) return;
+
+        // Clear any existing hide timer
+        if (errorBannerHideTimer) {
+            clearTimeout(errorBannerHideTimer);
+            errorBannerHideTimer = null;
+        }
+
+        banner.querySelector('.error-banner__message').textContent = message;
+        banner.classList.remove('hidden');
+
+        // Auto-hide after 5 seconds
+        errorBannerHideTimer = setTimeout(() => {
+            hideError();
+        }, 5000);
+    }
+
+    function hideError() {
+        const banner = document.getElementById('error-banner');
+        if (!banner) return;
+        banner.classList.add('hidden');
+        if (errorBannerHideTimer) {
+            clearTimeout(errorBannerHideTimer);
+            errorBannerHideTimer = null;
+        }
+    }
+
+    // Initialize error banner dismiss button
+    function initErrorBanner() {
+        const banner = document.getElementById('error-banner');
+        if (!banner) return;
+        const dismissBtn = banner.querySelector('.error-banner__dismiss');
+        if (dismissBtn) {
+            dismissBtn.addEventListener('click', hideError);
+        }
+    }
+
+    function isDaemonNotRunningError(error) {
+        const msg = String(error).toLowerCase();
+        return msg.includes('daemon not running') ||
+               msg.includes('pipe') ||
+               msg.includes('connection refused') ||
+               msg.includes('not connected');
+    }
+
+    // ============================================================================
     // Utility Functions
     // ============================================================================
     function escapeHtml(text) {
@@ -664,6 +728,7 @@
         cacheElements();
         initTabs();
         initDashboardEvents();
+        initErrorBanner();
         await initGamesPage();
         await initSettingsPage();
         startStatusPolling();
