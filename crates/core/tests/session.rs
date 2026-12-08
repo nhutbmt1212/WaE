@@ -2,6 +2,8 @@ use gameboost_core::config::{GameProfile, Settings};
 use gameboost_core::session::Session;
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,6 +45,25 @@ fn spawn_test_ping() -> ChildGuard {
     ChildGuard(child)
 }
 
+/// Creates a unique copy of ping.exe for test isolation to avoid interference
+/// from parallel test runs. Returns (exe_name, temp_dir_guard).
+fn spawn_unique_ping() -> (String, ChildGuard, tempfile::TempDir) {
+    let temp_dir = tempfile::tempdir().expect("failed to create temp dir");
+    let src = PathBuf::from("C:\\Windows\\System32\\ping.exe");
+    let unique_name = format!("ping_test_{}_{}.exe", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let dst = temp_dir.path().join(&unique_name);
+    fs::copy(&src, &dst).expect("failed to copy ping.exe");
+
+    let child = Command::new(&dst)
+        .arg("-n")
+        .arg("30")
+        .arg("127.0.0.1")
+        .spawn()
+        .expect("failed to spawn unique ping");
+
+    (unique_name, ChildGuard(child), temp_dir)
+}
+
 fn make_test_profile_ping(enabled_tiers: BTreeSet<String>) -> GameProfile {
     let mut tier_settings = std::collections::BTreeMap::new();
     tier_settings.insert(
@@ -52,6 +73,20 @@ fn make_test_profile_ping(enabled_tiers: BTreeSet<String>) -> GameProfile {
     GameProfile {
         name: "test".to_string(),
         exes: vec!["ping.exe".to_string()],
+        enabled_tiers,
+        tier_settings,
+    }
+}
+
+fn make_test_profile_unique(exes: Vec<String>, enabled_tiers: BTreeSet<String>) -> GameProfile {
+    let mut tier_settings = std::collections::BTreeMap::new();
+    tier_settings.insert(
+        "cpu_priority".to_string(),
+        json!({ "level": "high" }),
+    );
+    GameProfile {
+        name: "test".to_string(),
+        exes,
         enabled_tiers,
         tier_settings,
     }
@@ -259,4 +294,144 @@ fn session_to_json_from_json_roundtrip_preserves_applied_tiers() {
         assert!(entry.get("tier").is_some(), "each applied entry should have tier");
         assert!(entry.get("undo").is_some(), "each applied entry should have undo");
     }
+}
+
+#[test]
+fn session_enforce_no_new_pids_returns_empty_and_undo_unchanged() {
+    // Scenario (a): session runs cpu_priority with 1 pid; enforce → tier has NO new entries
+    // for that pid → undo blob entry for that pid UNCHANGED.
+    let (exe_name, _guard, _temp_dir) = spawn_unique_ping();
+    let pid = _guard.0.id();
+
+    assert!(wait_for_pid(pid, Duration::from_secs(10)), "pid {pid} not found");
+
+    let mut enabled_tiers = BTreeSet::new();
+    enabled_tiers.insert("cpu_priority".to_string());
+    let profile = make_test_profile_unique(vec![exe_name], enabled_tiers);
+    let settings = make_settings();
+
+    let mut session = Session::start(&profile, &settings).expect("Session::start should succeed");
+
+    // Capture the undo entry for our pid before enforce
+    let json_before = session.to_json();
+    let entry_before = json_before["applied"][0]["undo"]["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .find(|e| e["pid"].as_u64() == Some(pid as u64))
+        .expect("our pid should have entry before enforce")
+        .clone();
+
+    // Call enforce with same profile/settings (no new pids spawned by us)
+    let _new_tiers = session.enforce(&profile, &settings).expect("enforce should succeed");
+
+    // The undo entry for our pid should be unchanged (byte-identical)
+    let json_after = session.to_json();
+    let entry_after = json_after["applied"][0]["undo"]["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .find(|e| e["pid"].as_u64() == Some(pid as u64))
+        .expect("our pid should still have entry after enforce");
+    assert_eq!(
+        entry_before.to_string(),
+        entry_after.to_string(),
+        "undo entry for our pid should be byte-identical before/after enforce"
+    );
+
+    // Applied tiers should still be just cpu_priority
+    assert_eq!(session.applied_tiers(), &["cpu_priority"]);
+}
+
+#[test]
+fn session_enforce_new_pid_adds_entry_preserves_old_undo_and_revert_all_restores_both() {
+    // Scenario (b): spawn pid 2, enforce → ["cpu_priority"], blob has entries for both pids,
+    // old entry keeps original old_priority, revert_all → BOTH back to NORMAL
+    let (exe_name, guard1, _temp_dir1) = spawn_unique_ping();
+    let pid1 = guard1.0.id();
+
+    assert!(wait_for_pid(pid1, Duration::from_secs(10)), "pid1 {pid1} not found");
+
+    let mut enabled_tiers = BTreeSet::new();
+    enabled_tiers.insert("cpu_priority".to_string());
+    let profile = make_test_profile_unique(vec![exe_name.clone()], enabled_tiers);
+    let settings = make_settings();
+
+    let mut session = Session::start(&profile, &settings).expect("Session::start should succeed");
+
+    // Get the old_priority from pid1's entry before spawning second process
+    let json_before = session.to_json();
+    let entry_pid1_before = json_before["applied"][0]["undo"]["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .find(|e| e["pid"].as_u64() == Some(pid1 as u64))
+        .expect("pid1 should have entry before enforce")
+        .clone();
+    let old_priority_pid1 = entry_pid1_before["old_priority"].as_u64().expect("old_priority should exist");
+
+    // Spawn second process with a different unique exe name
+    let (exe_name2, guard2, _temp_dir2) = spawn_unique_ping();
+    let pid2 = guard2.0.id();
+
+    assert!(wait_for_pid(pid2, Duration::from_secs(10)), "pid2 {pid2} not found");
+
+    // Update profile to include both exe names
+    let mut enabled_tiers = BTreeSet::new();
+    enabled_tiers.insert("cpu_priority".to_string());
+    let profile = make_test_profile_unique(vec![exe_name, exe_name2], enabled_tiers);
+    let settings = make_settings();
+
+    // Call enforce - should detect new pid and add entry
+    let new_tiers = session.enforce(&profile, &settings).expect("enforce should succeed");
+
+    // Should include cpu_priority as tier with new entries
+    assert!(new_tiers.contains(&"cpu_priority".to_string()), "enforce should return cpu_priority when new pid found, got {:?}", new_tiers);
+
+    // Verify blob has entries for both our pids
+    let json_after = session.to_json();
+    let entries = json_after["applied"][0]["undo"]["entries"].as_array().expect("entries should be array");
+
+    // Find entries for pid1 and pid2
+    let entry_pid1 = entries.iter().find(|e| e["pid"].as_u64() == Some(pid1 as u64)).expect("pid1 entry should exist");
+    let entry_pid2 = entries.iter().find(|e| e["pid"].as_u64() == Some(pid2 as u64)).expect("pid2 entry should exist");
+
+    // Old entry (pid1) should keep original old_priority (not overwritten by re-apply)
+    assert_eq!(
+        entry_pid1["old_priority"].as_u64(),
+        Some(old_priority_pid1),
+        "old entry pid1 should keep original old_priority, got {:?} expected {:?}",
+        entry_pid1["old_priority"].as_u64(),
+        Some(old_priority_pid1)
+    );
+
+    // New entry (pid2) should have its own old_priority (valid, not zero)
+    let old_priority_pid2 = entry_pid2["old_priority"].as_u64().expect("pid2 should have old_priority");
+    assert_ne!(old_priority_pid2, 0, "pid2 old_priority should not be 0");
+
+    // Verify both processes have HIGH_PRIORITY_CLASS before revert
+    let handle1 = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid1) }.expect("OpenProcess pid1");
+    let priority1 = unsafe { GetPriorityClass(handle1) };
+    unsafe { CloseHandle(handle1) }.ok();
+    assert_eq!(priority1, HIGH_PRIORITY_CLASS.0, "pid1 should be HIGH_PRIORITY_CLASS before revert");
+
+    let handle2 = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid2) }.expect("OpenProcess pid2");
+    let priority2 = unsafe { GetPriorityClass(handle2) };
+    unsafe { CloseHandle(handle2) }.ok();
+    assert_eq!(priority2, HIGH_PRIORITY_CLASS.0, "pid2 should be HIGH_PRIORITY_CLASS before revert");
+
+    // Revert all - should restore BOTH to NORMAL
+    let failures = session.revert_all();
+    assert!(failures.is_empty(), "revert_all should have no failures, got {:?}", failures);
+
+    // Both processes should be back to NORMAL (not HIGH)
+    let handle1 = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid1) }.expect("OpenProcess pid1 after revert");
+    let priority1 = unsafe { GetPriorityClass(handle1) };
+    unsafe { CloseHandle(handle1) }.ok();
+    assert_ne!(priority1, HIGH_PRIORITY_CLASS.0, "pid1 should NOT be HIGH_PRIORITY_CLASS after revert");
+
+    let handle2 = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid2) }.expect("OpenProcess pid2 after revert");
+    let priority2 = unsafe { GetPriorityClass(handle2) };
+    unsafe { CloseHandle(handle2) }.ok();
+    assert_ne!(priority2, HIGH_PRIORITY_CLASS.0, "pid2 should NOT be HIGH_PRIORITY_CLASS after revert");
 }
