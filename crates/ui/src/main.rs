@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -8,8 +7,6 @@ use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState, Glo
 
 mod config_cmd;
 mod daemon_cmd;
-
-static KILL_SWITCH_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     tauri::Builder::default()
@@ -47,6 +44,26 @@ fn main() {
             // Load tray icon from app icon resource (configured in tauri.conf.json bundle.icon)
             let icon = tauri::image::Image::from_app_icon_resource(32)?;
 
+            // Shared killswitch handler (used by tray menu and global hotkey)
+            let trigger_killswitch = || {
+                use gameboost_daemon::ipc::send_command;
+                match send_command("killswitch") {
+                    Ok(response) => {
+                        if let Some(ok) = response.get("ok").and_then(|v| v.as_bool()) {
+                            if ok {
+                                eprintln!("[Kill-switch] triggered successfully via IPC");
+                            } else {
+                                let err = response.get("error").and_then(|v| v.as_str()).unwrap_or("unknown");
+                                eprintln!("[Kill-switch] failed: {}", err);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[Kill-switch] error (daemon not running?): {}", e);
+                    }
+                }
+            };
+
             // Build tray icon
             let _tray = TrayIconBuilder::new()
                 .icon(icon)
@@ -59,10 +76,7 @@ fn main() {
                         }
                     }
                     "kill-switch" => {
-                        // Toggle kill switch state and log (real action wired in later task)
-                        let new_state = !KILL_SWITCH_ACTIVE.load(Ordering::SeqCst);
-                        KILL_SWITCH_ACTIVE.store(new_state, Ordering::SeqCst);
-                        eprintln!("[Kill-switch] toggled: {}", if new_state { "ON" } else { "OFF" });
+                        trigger_killswitch();
                     }
                     "exit" => {
                         app.exit(0);
@@ -102,33 +116,13 @@ fn main() {
                 });
             }
 
-            // Register global shortcut Ctrl+Alt+K for killswitch
-            let app_handle = handle.clone();
+            // Register global shortcut Ctrl+Alt+K for killswitch (uses same handler as tray)
             let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyK);
-            app_handle
+            handle
                 .global_shortcut()
                 .on_shortcut(shortcut, move |_app, _shortcut, event| {
                     if event.state == ShortcutState::Pressed {
-                        // Invoke killswitch directly via the daemon_cmd function logic
-                        // We can't call the Tauri command directly from here, but we can
-                        // emit an event to the frontend or call the IPC directly.
-                        // Simplest: call send_command("killswitch") from the daemon_cmd module.
-                        use gameboost_daemon::ipc::send_command;
-                        match send_command("killswitch") {
-                            Ok(response) => {
-                                if let Some(ok) = response.get("ok").and_then(|v| v.as_bool()) {
-                                    if ok {
-                                        eprintln!("[Global Hotkey] Kill-switch triggered successfully");
-                                    } else {
-                                        let err = response.get("error").and_then(|v| v.as_str()).unwrap_or("unknown");
-                                        eprintln!("[Global Hotkey] Kill-switch failed: {}", err);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[Global Hotkey] Kill-switch error (daemon not running?): {}", e);
-                            }
-                        }
+                        trigger_killswitch();
                     }
                 })
                 .expect("failed to register global shortcut Ctrl+Alt+K");
