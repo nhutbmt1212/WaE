@@ -67,6 +67,10 @@ fn write_ac_value_index(scheme_guid: &GUID, sub_guid: &GUID, setting_guid: &GUID
         )
     };
     if result.0 != 0 {
+        // ERROR_ACCESS_DENIED = 5
+        if result.0 == 5 {
+            bail!("PowerWriteACValueIndex failed: requires elevation (ERROR_ACCESS_DENIED)");
+        }
         bail!("PowerWriteACValueIndex failed with error code: {}", result.0);
     }
     Ok(())

@@ -138,3 +138,25 @@ fn core_parking_unelevated_asserts_is_supported_gate() {
     let optimizer = CoreParkingOptimizer;
     assert!(optimizer.is_supported(), "is_supported should be true even when unelevated");
 }
+
+#[test]
+fn core_parking_unelevated_apply_error_contains_elevat_if_fails() {
+    // When not elevated, apply may succeed or fail depending on system policy.
+    // If it fails, the error message must contain "elevat" (our enrichment for ERROR_ACCESS_DENIED).
+    if is_elevated() {
+        // Skip if we happen to be elevated
+        return;
+    }
+
+    let profile = make_test_profile();
+    let settings = Settings::default();
+    let ctx = make_apply_ctx(&profile, &settings);
+    let optimizer = CoreParkingOptimizer;
+
+    let result = optimizer.apply(&ctx);
+    if let Err(e) = result {
+        let err_msg = e.to_string().to_lowercase();
+        assert!(err_msg.contains("elevat"), "Error should mention elevation: {}", err_msg);
+    }
+    // If apply succeeds (system allows it unelevated), that's also fine - no assertion needed
+}
