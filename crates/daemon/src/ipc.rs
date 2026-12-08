@@ -28,7 +28,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     ReadFile, WriteFile,
 };
-use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -39,7 +39,6 @@ use windows::core::{PCWSTR, PWSTR};
 const PIPE_NAME: &str = r"\\.\pipe\gameboost-daemon";
 const PIPE_BUFFER_SIZE: u32 = 4096;
 const IPC_TIMEOUT_MS: u32 = 3000; // 3-second timeout for client operations
-const SERVER_READ_TIMEOUT_MS: u32 = 5000; // 5-second timeout for server read
 
 /// Options for configuring the IPC server (used primarily for testing)
 #[derive(Default)]
@@ -226,7 +225,7 @@ where
                     Ok(_) => {
                         // Connected immediately (rare)
                         connect_pending = false;
-                        handle_client(pipe_handle, &coordinator, options.skip_verification);
+                        handle_client(pipe_handle, &coordinator, options.skip_verification, &shutdown);
                         // Small delay to allow client to read response before disconnect
                         thread::sleep(Duration::from_millis(50));
                         unsafe { DisconnectNamedPipe(pipe_handle) }.ok();
@@ -242,7 +241,7 @@ where
                         } else if err_code == 231 {
                             // ERROR_PIPE_CONNECTED - client already connected
                             connect_pending = false;
-                            handle_client(pipe_handle, &coordinator, options.skip_verification);
+                            handle_client(pipe_handle, &coordinator, options.skip_verification, &shutdown);
                             // Small delay to allow client to read response before disconnect
                             thread::sleep(Duration::from_millis(50));
                             unsafe { DisconnectNamedPipe(pipe_handle) }.ok();
@@ -263,7 +262,7 @@ where
                     WAIT_OBJECT_0 => {
                         // Connection completed
                         connect_pending = false;
-                        handle_client(pipe_handle, &coordinator, options.skip_verification);
+                        handle_client(pipe_handle, &coordinator, options.skip_verification, &shutdown);
                         // Small delay to allow client to read response before disconnect
                         thread::sleep(Duration::from_millis(50));
                         unsafe { DisconnectNamedPipe(pipe_handle) }.ok();
@@ -284,7 +283,10 @@ where
 }
 
 /// Handle a single client connection
-fn handle_client(pipe_handle: HANDLE, coordinator: &Arc<Mutex<Coordinator>>, skip_verification: bool) {
+fn handle_client<F>(pipe_handle: HANDLE, coordinator: &Arc<Mutex<Coordinator>>, skip_verification: bool, shutdown: F)
+where
+    F: Fn() -> bool,
+{
     // Verify caller: get client PID and check exe path
     let mut client_pid: u32 = 0;
     let verify_result = unsafe { GetNamedPipeClientProcessId(pipe_handle, &mut client_pid) };
@@ -327,10 +329,11 @@ fn handle_client(pipe_handle: HANDLE, coordinator: &Arc<Mutex<Coordinator>>, ski
         }
     } else {
         // Skip verification (used for testing only)
+        eprintln!("warning: caller verification skipped (test mode)");
     }
 
     // Read request (JSON line)
-    let request = match read_json_line(pipe_handle) {
+    let request = match read_json_line(pipe_handle, &shutdown) {
         Ok(Some(req)) => req,
         Ok(None) => {
             // Client disconnected
@@ -456,7 +459,11 @@ fn send_error_response(pipe_handle: HANDLE, error: &str) {
 }
 
 /// Read a JSON line from the pipe with timeout (used by server)
-fn read_json_line(pipe_handle: HANDLE) -> Result<Option<Value>> {
+/// Checks shutdown closure every 100ms to allow graceful shutdown within 2s.
+fn read_json_line<F>(pipe_handle: HANDLE, shutdown: F) -> Result<Option<Value>>
+where
+    F: Fn() -> bool,
+{
     let mut buffer = Vec::with_capacity(4096);
     let mut temp_buf = [0u8; 1024];
 
@@ -471,71 +478,108 @@ fn read_json_line(pipe_handle: HANDLE) -> Result<Option<Value>> {
     }
     let _event_guard = EventGuard(event);
 
-    loop {
-        let mut overlapped = OVERLAPPED {
-            Internal: 0,
-            InternalHigh: 0,
-            Anonymous: windows::Win32::System::IO::OVERLAPPED_0 {
-                Anonymous: windows::Win32::System::IO::OVERLAPPED_0_0 {
-                    Offset: 0,
-                    OffsetHigh: 0,
-                },
+    // Track if we have a pending read operation
+    let mut read_pending = false;
+    let mut overlapped = OVERLAPPED {
+        Internal: 0,
+        InternalHigh: 0,
+        Anonymous: windows::Win32::System::IO::OVERLAPPED_0 {
+            Anonymous: windows::Win32::System::IO::OVERLAPPED_0_0 {
+                Offset: 0,
+                OffsetHigh: 0,
             },
-            hEvent: event,
-        };
+        },
+        hEvent: event,
+    };
 
-        let mut bytes_read: u32 = 0;
-        let result = unsafe {
-            ReadFile(
-                pipe_handle,
-                Some(&mut temp_buf),
-                Some(&mut bytes_read),
-                Some(&mut overlapped),
-            )
-        };
-
-        if let Err(e) = result {
-            let hresult = e.code().0 as u32;
-            let err_code = hresult & 0xFFFF;
-            if err_code == 997 { // ERROR_IO_PENDING
-                match unsafe { WaitForSingleObject(event, SERVER_READ_TIMEOUT_MS) } {
-                    WAIT_OBJECT_0 => {
-                        let mut actual_read: u32 = 0;
-                        unsafe { GetOverlappedResult(pipe_handle, &overlapped, &mut actual_read, false) }?;
-                        if actual_read == 0 {
-                            return Ok(None);
-                        }
-                        bytes_read = actual_read;
-                    }
-                    WAIT_TIMEOUT => return Err(anyhow::anyhow!("server read timeout after {}ms", SERVER_READ_TIMEOUT_MS)),
-                    _ => return Err(anyhow::anyhow!("WaitForSingleObject failed")),
-                }
-            } else {
-                let err = unsafe { GetLastError() };
-                if err.0 == 109 || err.0 == 233 { // ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED
-                    return Ok(None);
-                }
-                return Err(anyhow::anyhow!("ReadFile failed: {:?}", err));
+    loop {
+        // Check shutdown flag
+        if shutdown() {
+            // Cancel any pending I/O and return
+            if read_pending {
+                unsafe { CancelIoEx(pipe_handle, Some(&overlapped)) }.ok();
             }
-        }
-
-        if bytes_read == 0 {
             return Ok(None);
         }
 
-        buffer.extend_from_slice(&temp_buf[..bytes_read as usize]);
+        // If no pending read, initiate one
+        let mut bytes_read: u32 = 0;
+        if !read_pending {
+            let result = unsafe {
+                ReadFile(
+                    pipe_handle,
+                    Some(&mut temp_buf),
+                    Some(&mut bytes_read),
+                    Some(&mut overlapped),
+                )
+            };
 
-        // Check for newline
-        if let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
-            let line = String::from_utf8_lossy(&buffer[..newline_pos]).to_string();
-            buffer.drain(..=newline_pos);
-            let value: Value = serde_json::from_str(&line).context("malformed JSON")?;
-            return Ok(Some(value));
+            if let Err(e) = result {
+                let hresult = e.code().0 as u32;
+                let err_code = hresult & 0xFFFF;
+                if err_code == 997 { // ERROR_IO_PENDING
+                    read_pending = true;
+                } else {
+                    let err = unsafe { GetLastError() };
+                    if err.0 == 109 || err.0 == 233 { // ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED
+                        return Ok(None);
+                    }
+                    return Err(anyhow::anyhow!("ReadFile failed: {:?}", err));
+                }
+            } else {
+                // Connected immediately (rare)
+                if bytes_read == 0 {
+                    return Ok(None);
+                }
+                buffer.extend_from_slice(&temp_buf[..bytes_read as usize]);
+                if let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&buffer[..newline_pos]).to_string();
+                    buffer.drain(..=newline_pos);
+                    let value: Value = serde_json::from_str(&line).context("malformed JSON")?;
+                    return Ok(Some(value));
+                }
+                if buffer.len() > 65536 {
+                    return Err(anyhow::anyhow!("request too large"));
+                }
+                continue;
+            }
         }
 
-        // Prevent unbounded growth
-        if buffer.len() > 65536 {
-            return Err(anyhow::anyhow!("request too large"));
+        // Wait for pending read with short timeout to check shutdown
+        match unsafe { WaitForSingleObject(event, 100) } {
+            WAIT_OBJECT_0 => {
+                // Read completed
+                read_pending = false;
+                let mut actual_read: u32 = 0;
+                unsafe { GetOverlappedResult(pipe_handle, &overlapped, &mut actual_read, false) }?;
+                if actual_read == 0 {
+                    return Ok(None);
+                }
+                bytes_read = actual_read;
+                buffer.extend_from_slice(&temp_buf[..bytes_read as usize]);
+
+                // Check for newline
+                if let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&buffer[..newline_pos]).to_string();
+                    buffer.drain(..=newline_pos);
+                    let value: Value = serde_json::from_str(&line).context("malformed JSON")?;
+                    return Ok(Some(value));
+                }
+
+                // Prevent unbounded growth
+                if buffer.len() > 65536 {
+                    return Err(anyhow::anyhow!("request too large"));
+                }
+                // Continue loop to read more
+            }
+            WAIT_TIMEOUT => {
+                // Timeout - check shutdown and continue
+                continue;
+            }
+            _ => {
+                // Other error (WAIT_FAILED, etc.)
+                return Err(anyhow::anyhow!("WaitForSingleObject failed"));
+            }
         }
     }
 }
@@ -623,7 +667,11 @@ fn write_json_line_with_timeout(pipe_handle: HANDLE, value: &Value) -> Result<()
                         total_written += actual_written as usize;
                         continue;
                     }
-                    WAIT_TIMEOUT => return Err(anyhow::anyhow!("write timeout after {}ms", IPC_TIMEOUT_MS)),
+                    WAIT_TIMEOUT => {
+                        // Cancel pending I/O on timeout
+                        unsafe { CancelIoEx(pipe_handle, Some(&overlapped)) }.ok();
+                        return Err(anyhow::anyhow!("write timeout after {}ms", IPC_TIMEOUT_MS));
+                    }
                     _ => return Err(anyhow::anyhow!("WaitForSingleObject failed")),
                 }
             } else {
@@ -690,7 +738,11 @@ fn read_json_line_with_timeout(pipe_handle: HANDLE) -> Result<Option<Value>> {
                         }
                         bytes_read = actual_read;
                     }
-                    WAIT_TIMEOUT => return Err(anyhow::anyhow!("read timeout after {}ms", IPC_TIMEOUT_MS)),
+                    WAIT_TIMEOUT => {
+                        // Cancel pending I/O on timeout
+                        unsafe { CancelIoEx(pipe_handle, Some(&overlapped)) }.ok();
+                        return Err(anyhow::anyhow!("read timeout after {}ms", IPC_TIMEOUT_MS));
+                    }
                     _ => return Err(anyhow::anyhow!("WaitForSingleObject failed")),
                 }
             } else {

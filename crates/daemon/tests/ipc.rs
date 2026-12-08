@@ -13,6 +13,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
+use windows::Win32::Foundation::{HANDLE, CloseHandle};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::core::PCWSTR;
 
 /// Helper to create a test coordinator with temporary paths
 fn make_test_coordinator() -> Coordinator {
@@ -118,6 +124,25 @@ fn test_server_shutdown_thread_ends_within_2s() {
     // Give server time to start
     thread::sleep(Duration::from_millis(100));
 
+    // Connect a silent client (connect but don't send any data)
+    let pipe_name_wide: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
+    let client_handle = unsafe {
+        CreateFileW(
+            PCWSTR(pipe_name_wide.as_ptr()),
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            None,
+        )
+    }.expect("Failed to connect client");
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) { unsafe { CloseHandle(self.0) }.ok(); }
+    }
+    let _client_guard = HandleGuard(client_handle);
+
     let start = Instant::now();
     shutdown_flag.store(true, std::sync::atomic::Ordering::SeqCst);
     let join_result = handle.join();
@@ -126,7 +151,7 @@ fn test_server_shutdown_thread_ends_within_2s() {
     assert!(join_result.is_ok(), "Server thread should join cleanly");
     assert!(
         elapsed < Duration::from_secs(2),
-        "Server thread should exit within 2s, took {:?}",
+        "Server thread should exit within 2s with connected silent client, took {:?}",
         elapsed
     );
 }
