@@ -1,0 +1,16 @@
+[package]
+name = "gameboost-ui"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "gameboost-ui"
+path = "src/main.rs"
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+anyhow = "1"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
