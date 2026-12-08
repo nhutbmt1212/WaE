@@ -2,12 +2,31 @@
 
 use gameboost_core::config::{Config, GameProfile};
 use gameboost_core::registry_map::all_optimizers;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// DTO for config serialization — same as Config since GameProfile already carries exes.
 pub type ConfigDto = Config;
+
+/// Tier info for frontend display.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierInfo {
+    pub id: String,
+    pub supported: bool,
+}
+
+/// Get all tier IDs from the optimizer registry with support status (pure logic).
+pub fn list_tiers_dto() -> Vec<TierInfo> {
+    all_optimizers()
+        .into_iter()
+        .map(|o| TierInfo {
+            id: o.id().to_string(),
+            supported: o.is_supported(),
+        })
+        .collect()
+}
 
 /// Get all valid tier IDs from the optimizer registry.
 fn valid_tier_ids() -> BTreeSet<String> {
@@ -160,4 +179,10 @@ pub fn set_game_tiers(
     let dto = set_game_tiers_in_config(&mut config, &name, tiers, reserved_cores)?;
     save_config_dto(&path, config.clone())?;
     Ok(dto)
+}
+
+/// Tauri command: list all available tiers with support status.
+#[tauri::command]
+pub fn list_tiers() -> Vec<TierInfo> {
+    list_tiers_dto()
 }

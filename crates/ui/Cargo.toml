@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
 anyhow = "1"
 gameboost-core = { path = "../core" }
 gameboost-daemon = { path = "../../crates/daemon" }

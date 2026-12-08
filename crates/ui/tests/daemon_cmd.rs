@@ -4,7 +4,7 @@
 
 use gameboost_ui::daemon_cmd::{
     parse_status, parse_killswitch_response, parse_autostart_response,
-    get_default_config_path, StatusDto,
+    get_default_config_path,
 };
 
 #[test]
@@ -19,7 +19,7 @@ fn parse_status_ok_true_returns_status_dto() {
 
     let result = parse_status(&json).expect("parse_status should succeed on ok:true");
 
-    assert_eq!(result.connected, true);
+    assert!(result.connected);
     assert_eq!(result.applied_tiers, vec!["cpu_priority", "cpu_ecoqos"]);
     assert_eq!(result.profile, Some("gaming".to_string()));
     assert!((result.cpu_percent - 12.5).abs() < f32::EPSILON);
@@ -85,7 +85,7 @@ fn parse_autostart_ok_true_returns_installed() {
     });
 
     let result = parse_autostart_response(&json).expect("parse_autostart_response should succeed");
-    assert_eq!(result, true);
+    assert!(result);
 }
 
 #[test]
@@ -108,4 +108,36 @@ fn get_default_config_path_returns_exe_dir_gameboost_toml() {
     assert!(path.ends_with(r"\gameboost.toml") || path.ends_with("/gameboost.toml"), "Path should end with gameboost.toml: {}", path);
     // Should be absolute
     assert!(std::path::Path::new(&path).is_absolute(), "Path should be absolute: {}", path);
+}
+
+#[test]
+fn parse_autostart_status_ok_true_returns_installed() {
+    let json = serde_json::json!({
+        "ok": true,
+        "installed": true
+    });
+
+    let result = gameboost_ui::daemon_cmd::parse_autostart_response(&json).expect("parse should succeed");
+    assert!(result);
+}
+
+#[test]
+fn parse_autostart_status_ok_false_returns_false() {
+    let json = serde_json::json!({
+        "ok": true,
+        "installed": false
+    });
+
+    let result = gameboost_ui::daemon_cmd::parse_autostart_response(&json).expect("parse should succeed");
+    assert!(!result);
+}
+
+#[test]
+fn parse_autostart_status_missing_installed_defaults_false() {
+    let json = serde_json::json!({
+        "ok": true
+    });
+
+    let result = gameboost_ui::daemon_cmd::parse_autostart_response(&json).expect("parse should succeed");
+    assert!(!result);
 }

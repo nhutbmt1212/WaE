@@ -1,75 +1,163 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="vi">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>GameBoost</title>
-    <style>
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
-            background: #1e1e28;
-            color: #e8e8f0;
-            min-height: 100vh;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-        }
-        .container {
-            text-align: center;
-            padding: 2rem;
-        }
-        h1 {
-            font-size: 3rem;
-            font-weight: 700;
-            background: linear-gradient(135deg, #64c8ff 0%, #a855f7 100%);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            background-clip: text;
-            margin-bottom: 1rem;
-        }
-        .subtitle {
-            font-size: 1.25rem;
-            color: #8888a0;
-            margin-bottom: 2rem;
-        }
-        .status {
-            display: inline-flex;
-            align-items: center;
-            gap: 0.5rem;
-            padding: 0.75rem 1.5rem;
-            background: rgba(100, 200, 255, 0.1);
-            border: 1px solid rgba(100, 200, 255, 0.3);
-            border-radius: 9999px;
-            font-size: 0.875rem;
-            color: #64c8ff;
-        }
-        .status-dot {
-            width: 8px;
-            height: 8px;
-            background: #64c8ff;
-            border-radius: 50%;
-            animation: pulse 2s infinite;
-        }
-        @keyframes pulse {
-            0%, 100% { opacity: 1; }
-            50% { opacity: 0.4; }
-        }
-    </style>
+    <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <div class="container">
-        <h1>GameBoost</h1>
-        <p class="subtitle">System optimizer for gaming — Tauri 2 scaffold</p>
-        <div class="status">
-            <span class="status-dot"></span>
-            <span>UI scaffold ready — daemon integration pending</span>
-        </div>
+    <div class="app">
+        <!-- Header with tabs -->
+        <header class="header">
+            <div class="header-left">
+                <h1 class="app-title">GameBoost</h1>
+            </div>
+            <nav class="tabs" role="tablist">
+                <button class="tab" role="tab" data-tab="dashboard" aria-selected="true">Bảng điều khiển</button>
+                <button class="tab" role="tab" data-tab="games" aria-selected="false">Trò chơi</button>
+                <button class="tab" role="tab" data-tab="settings" aria-selected="false">Cài đặt</button>
+            </nav>
+            <div class="header-right">
+                <span id="daemon-badge" class="badge badge--disconnected" aria-live="polite">
+                    <span class="badge__dot"></span>
+                    <span class="badge__text">Daemon không chạy</span>
+                </span>
+            </div>
+        </header>
+
+        <!-- Main content -->
+        <main class="main" role="tabpanel">
+            <!-- Dashboard Page -->
+            <section id="page-dashboard" class="page page--active" aria-labelledby="dashboard-title">
+                <div class="page-header">
+                    <h2 id="dashboard-title">Bảng điều khiển</h2>
+                </div>
+
+                <div class="dashboard-grid">
+                    <!-- Connection Status Card -->
+                    <article class="card card--status">
+                        <h3 class="card__title">Trạng thái kết nối</h3>
+                        <div class="status-display">
+                            <div id="status-indicator" class="status-indicator status-indicator--disconnected">
+                                <span class="status-indicator__dot"></span>
+                                <span class="status-indicator__text">Daemon không chạy</span>
+                            </div>
+                            <button id="btn-start-daemon" class="btn btn--primary" style="display: none;">Khởi động daemon</button>
+                        </div>
+                    </article>
+
+                    <!-- Current Profile Card -->
+                    <article class="card">
+                        <h3 class="card__title">Hồ sơ hiện tại</h3>
+                        <div class="profile-display">
+                            <span id="current-profile" class="profile-name">—</span>
+                        </div>
+                    </article>
+
+                    <!-- Applied Tiers Card -->
+                    <article class="card">
+                        <h3 class="card__title">Tier đã áp dụng</h3>
+                        <div id="applied-tiers" class="tier-list tier-list--applied">
+                            <span class="tier-list__empty">Không có tier nào được áp dụng</span>
+                        </div>
+                    </article>
+
+                    <!-- System Stats Card -->
+                    <article class="card">
+                        <h3 class="card__title">Hệ thống</h3>
+                        <div class="stats-grid">
+                            <div class="stat">
+                                <span class="stat__label">CPU</span>
+                                <span id="cpu-stat" class="stat__value">0%</span>
+                            </div>
+                            <div class="stat">
+                                <span class="stat__label">RAM</span>
+                                <span id="ram-stat" class="stat__value">0%</span>
+                            </div>
+                        </div>
+                    </article>
+
+                    <!-- Kill Switch Card -->
+                    <article class="card card--killswitch">
+                        <h3 class="card__title">Kill-switch</h3>
+                        <p class="card__desc">Hoàn tác tất cả tối ưu hóa và khôi phục trạng thái gốc</p>
+                        <button id="btn-killswitch" class="btn btn--danger btn--large" disabled>
+                            <span class="btn__icon">⚠</span>
+                            <span class="btn__text">Kill-switch</span>
+                        </button>
+                        <p id="killswitch-confirm-hint" class="confirm-hint hidden">Nhấn một lần nữa để xác nhận</p>
+                    </article>
+                </div>
+            </section>
+
+            <!-- Games Page -->
+            <section id="page-games" class="page" aria-labelledby="games-title">
+                <div class="page-header">
+                    <h2 id="games-title">Trò chơi</h2>
+                    <button id="btn-add-game" class="btn btn--primary">Thêm game</button>
+                </div>
+
+                <div id="games-list" class="games-list">
+                    <div class="games-list__empty">Chưa có game nào. Nhấn "Thêm game" để bắt đầu.</div>
+                </div>
+
+                <!-- Game Tier Editor Modal -->
+                <dialog id="game-tier-modal" class="modal">
+                    <form class="modal__form" method="dialog">
+                        <header class="modal__header">
+                            <h3 class="modal__title">Chỉnh sửa tier cho <span id="modal-game-name"></span></h3>
+                            <button class="modal__close" value="cancel" aria-label="Đóng">×</button>
+                        </header>
+                        <div class="modal__body">
+                            <div id="tier-checkboxes" class="tier-checkboxes">
+                                <!-- Tier checkboxes will be inserted here -->
+                            </div>
+                            <div id="reserved-cores-field" class="form-field hidden">
+                                <label for="reserved-cores" class="form-field__label">CPU cores dành riêng (csv, 0-15)</label>
+                                <input type="text" id="reserved-cores" class="form-field__input" placeholder="Ví dụ: 0,1,2,3,4,5,6,7,8,9,10,11 (16 cores i5-13400F)">
+                                <p id="reserved-cores-error" class="form-field__error hidden"></p>
+                            </div>
+                        </div>
+                        <footer class="modal__footer">
+                            <button type="button" class="btn btn--secondary" value="cancel">Hủy</button>
+                            <button type="submit" class="btn btn--primary">Lưu</button>
+                        </footer>
+                    </form>
+                </dialog>
+            </section>
+
+            <!-- Settings Page -->
+            <section id="page-settings" class="page" aria-labelledby="settings-title">
+                <div class="page-header">
+                    <h2 id="settings-title">Cài đặt</h2>
+                </div>
+
+                <article class="card">
+                    <h3 class="card__title">Tự khởi động cùng Windows</h3>
+                    <div class="setting-row">
+                        <label class="toggle">
+                            <input type="checkbox" id="autostart-toggle" disabled>
+                            <span class="toggle__slider"></span>
+                        </label>
+                        <div class="setting-row__info">
+                            <span class="setting-row__label">Tự động chạy GameBoost khi đăng nhập Windows</span>
+                            <span id="autostart-hint" class="setting-row__hint">Khởi động daemon trước để thay đổi cài đặt này</span>
+                        </div>
+                    </div>
+                </article>
+
+                <article class="card">
+                    <h3 class="card__title">Đường dẫn cấu hình</h3>
+                    <div class="config-path">
+                        <code id="config-path" class="config-path__code">Đang tải...</code>
+                        <button id="btn-copy-config-path" class="btn btn--ghost btn--small" title="Sao chép đường dẫn">📋</button>
+                    </div>
+                </article>
+            </section>
+        </main>
     </div>
+
+    <script src="app.js"></script>
 </body>
 </html>

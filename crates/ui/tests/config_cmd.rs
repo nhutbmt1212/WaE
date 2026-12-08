@@ -253,3 +253,50 @@ fn set_game_tiers_in_config_errors_on_missing_game() {
     let err = result.unwrap_err();
     assert!(err.contains("not found") || err.contains("missing"));
 }
+
+#[test]
+fn list_tiers_returns_all_optimizer_ids() {
+    let tiers = gameboost_ui::config_cmd::list_tiers_dto();
+
+    // Should have at least the 18 known tier IDs
+    assert!(tiers.len() >= 18, "Expected at least 18 tiers, got {}", tiers.len());
+
+    // Check specific known tier IDs exist
+    let tier_ids: Vec<_> = tiers.iter().map(|t| t.id.as_str()).collect();
+    assert!(tier_ids.contains(&"cpu_priority"));
+    assert!(tier_ids.contains(&"cpu_ecoqos"));
+    assert!(tier_ids.contains(&"cpu_affinity"));
+    assert!(tier_ids.contains(&"cpu_core_parking"));
+    assert!(tier_ids.contains(&"cpu_priority_bg"));
+    assert!(tier_ids.contains(&"cpu_ecoqos_bg"));
+    assert!(tier_ids.contains(&"gpu_preference"));
+    assert!(tier_ids.contains(&"nvidia_lock_clocks"));
+    assert!(tier_ids.contains(&"power_plan"));
+    assert!(tier_ids.contains(&"ram_memcompress"));
+    assert!(tier_ids.contains(&"ram_standby"));
+    assert!(tier_ids.contains(&"ram_trim"));
+    assert!(tier_ids.contains(&"registry_tweaks"));
+    assert!(tier_ids.contains(&"sys_gamedvr"));
+    assert!(tier_ids.contains(&"sys_mmcss"));
+    assert!(tier_ids.contains(&"sys_services"));
+    assert!(tier_ids.contains(&"sys_suspend_bg"));
+    assert!(tier_ids.contains(&"timer_resolution"));
+
+    // All tiers should have supported field (bool)
+    for tier in &tiers {
+        // Just verify the field exists and is a bool - we can't assert specific values
+        // as they depend on the test environment (e.g., nvidia-smi presence, elevation)
+        let _ = tier.supported;
+    }
+}
+
+#[test]
+fn list_tiers_supported_field_is_bool() {
+    let tiers = gameboost_ui::config_cmd::list_tiers_dto();
+    for tier in tiers {
+        // This test just ensures the struct serializes correctly with a bool
+        let json = serde_json::to_value(&tier).unwrap();
+        assert!(json.get("supported").unwrap().is_boolean());
+        assert!(json.get("id").unwrap().is_string());
+    }
+}

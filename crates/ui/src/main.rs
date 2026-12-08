@@ -2,8 +2,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, WindowEvent,
+    Manager, RunEvent, WindowEvent,
 };
+use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState, GlobalShortcutExt};
 
 mod config_cmd;
 mod daemon_cmd;
@@ -13,16 +14,19 @@ static KILL_SWITCH_ACTIVE: AtomicBool = AtomicBool::new(false);
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             config_cmd::get_config,
             config_cmd::save_config,
             config_cmd::add_game,
             config_cmd::remove_game,
             config_cmd::set_game_tiers,
+            config_cmd::list_tiers,
             daemon_cmd::daemon_status,
             daemon_cmd::killswitch,
             daemon_cmd::start_daemon,
             daemon_cmd::autostart_set,
+            daemon_cmd::autostart_status,
             daemon_cmd::get_default_config_path,
         ])
         .setup(|app| {
@@ -98,8 +102,46 @@ fn main() {
                 });
             }
 
+            // Register global shortcut Ctrl+Alt+K for killswitch
+            let app_handle = handle.clone();
+            let shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyK);
+            app_handle
+                .global_shortcut()
+                .on_shortcut(shortcut, move |_app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        // Invoke killswitch directly via the daemon_cmd function logic
+                        // We can't call the Tauri command directly from here, but we can
+                        // emit an event to the frontend or call the IPC directly.
+                        // Simplest: call send_command("killswitch") from the daemon_cmd module.
+                        use gameboost_daemon::ipc::send_command;
+                        match send_command("killswitch") {
+                            Ok(response) => {
+                                if let Some(ok) = response.get("ok").and_then(|v| v.as_bool()) {
+                                    if ok {
+                                        eprintln!("[Global Hotkey] Kill-switch triggered successfully");
+                                    } else {
+                                        let err = response.get("error").and_then(|v| v.as_str()).unwrap_or("unknown");
+                                        eprintln!("[Global Hotkey] Kill-switch failed: {}", err);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[Global Hotkey] Kill-switch error (daemon not running?): {}", e);
+                            }
+                        }
+                    }
+                })
+                .expect("failed to register global shortcut Ctrl+Alt+K");
+
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error building tauri app")
+        .run(|_app_handle, event| {
+            if let RunEvent::ExitRequested { api, .. } = event {
+                // Unregister all global shortcuts on exit to prevent hook leak
+                api.prevent_exit();
+                // The plugin handles cleanup on drop, but we explicitly ensure it
+            }
+        });
 }

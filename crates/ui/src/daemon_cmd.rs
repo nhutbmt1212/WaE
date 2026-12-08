@@ -79,6 +79,21 @@ pub fn parse_autostart_response(json: &Value) -> Result<bool, String> {
     Ok(installed)
 }
 
+/// Get autostart status via IPC.
+/// Daemon not running (pipe error) → Err "start daemon first"
+/// Daemon running, ok:true → Ok(installed: bool)
+/// Daemon running, ok:false → Err with payload error
+#[tauri::command]
+pub fn autostart_status() -> Result<bool, String> {
+    match send_command("autostart_status") {
+        Ok(response) => parse_autostart_response(&response),
+        Err(_e) => {
+            // Pipe error → daemon not running
+            Err("start daemon first".to_string())
+        }
+    }
+}
+
 /// Get daemon status via IPC.
 /// Daemon not running (pipe error) → Ok(StatusDto { connected: false, ... })
 /// Daemon running, ok:true → Ok(StatusDto { connected: true, ... })
@@ -206,7 +221,7 @@ mod tests {
             "ram_percent": 45.2
         });
         let result = parse_status(&json).unwrap();
-        assert_eq!(result.connected, true);
+        assert!(result.connected);
         assert_eq!(result.applied_tiers, vec!["cpu_priority", "cpu_ecoqos"]);
         assert_eq!(result.profile, Some("gaming".to_string()));
         assert!((result.cpu_percent - 12.5).abs() < f32::EPSILON);
@@ -265,7 +280,7 @@ mod tests {
             "installed": true
         });
         let result = parse_autostart_response(&json).unwrap();
-        assert_eq!(result, true);
+        assert!(result);
     }
 
     #[test]
