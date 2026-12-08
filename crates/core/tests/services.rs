@@ -1,4 +1,3 @@
-use gameboost_core::blacklist::is_protected;
 use gameboost_core::config::{GameProfile, Settings};
 use gameboost_core::optimizer::{ApplyCtx, Optimizer};
 use gameboost_core::optimizers::services::ServicesOptimizer;
@@ -98,9 +97,11 @@ fn services_empty_settings_returns_empty_entries() {
 fn services_protected_name_is_skipped() {
     let optimizer = ServicesOptimizer;
     let profile = make_test_profile();
-    let mut settings = Settings::default();
+    let settings = Settings {
+        stopped_services: vec!["services".to_string()],
+        ..Settings::default()
+    };
     // "services" is in the protected list (from services.exe)
-    settings.stopped_services = vec!["services".to_string()];
     let ctx = make_apply_ctx(&profile, &settings);
 
     let undo = optimizer.apply(&ctx).expect("apply should succeed with protected service");
@@ -115,9 +116,11 @@ fn services_protected_name_is_skipped() {
 fn services_nonexistent_service_returns_error_in_failed() {
     let optimizer = ServicesOptimizer;
     let profile = make_test_profile();
-    let mut settings = Settings::default();
+    let settings = Settings {
+        stopped_services: vec!["GameBoostNoSvc".to_string()],
+        ..Settings::default()
+    };
     // Non-existent service
-    settings.stopped_services = vec!["GameBoostNoSvc".to_string()];
     let ctx = make_apply_ctx(&profile, &settings);
 
     let undo = optimizer.apply(&ctx).expect("apply should not panic for nonexistent service");
@@ -141,8 +144,10 @@ fn services_sysmain_stop_start_roundtrip_elevated() {
 
     let optimizer = ServicesOptimizer;
     let profile = make_test_profile();
-    let mut settings = Settings::default();
-    settings.stopped_services = vec!["SysMain".to_string()];
+    let settings = Settings {
+        stopped_services: vec!["SysMain".to_string()],
+        ..Settings::default()
+    };
     let ctx = make_apply_ctx(&profile, &settings);
 
     // Snapshot initial state

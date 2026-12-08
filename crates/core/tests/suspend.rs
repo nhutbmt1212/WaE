@@ -84,8 +84,8 @@ fn suspend_bg_apply_revert() {
     thread::sleep(Duration::from_millis(200));
     let mut system = System::new_all();
     system.refresh_processes(ProcessesToUpdate::All);
-    let p1 = system.process(Pid::from_u32(pid1)).expect("pid1 should exist after suspend");
-    let p2 = system.process(Pid::from_u32(pid2)).expect("pid2 should exist after suspend");
+    let _p1 = system.process(Pid::from_u32(pid1)).expect("pid1 should exist after suspend");
+    let _p2 = system.process(Pid::from_u32(pid2)).expect("pid2 should exist after suspend");
     // Revert - should resume both processes
     optimizer.revert(&undo).expect("revert should succeed");
 

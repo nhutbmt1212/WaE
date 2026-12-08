@@ -121,7 +121,6 @@ impl Optimizer for SuspendBgOptimizer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::blacklist::is_protected;
 
     #[test]

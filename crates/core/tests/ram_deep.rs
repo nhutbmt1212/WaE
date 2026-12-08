@@ -170,8 +170,7 @@ fn ram_memcompress_undo_blob_shape() {
     let ctx = make_apply_ctx(&profile, &settings);
 
     let result = optimizer.apply(&ctx);
-    if result.is_ok() {
-        let undo = result.unwrap();
+    if let Ok(undo) = result {
         // Should have exactly "was_enabled" key with boolean value
         assert!(undo.get("was_enabled").is_some(), "undo must have 'was_enabled' field");
         let was_enabled = undo.get("was_enabled").and_then(|v| v.as_bool());

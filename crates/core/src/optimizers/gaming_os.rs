@@ -4,12 +4,54 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
+/// Registry paths for GameDVR (production defaults)
+const GAMEDVR_PATH_1: &str = r"System\GameConfigStore";
+const GAMEDVR_VALUE_1: &str = "GameDVR_Enabled";
+const GAMEDVR_PATH_2: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR";
+const GAMEDVR_VALUE_2: &str = "AppCaptureEnabled";
+
+/// Registry path for MMCSS Games Task Priority (production default)
+const MMCSS_PATH: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games";
+const MMCSS_GPU_PRIORITY: &str = "GPU Priority";
+const MMCSS_PRIORITY: &str = "Priority";
+const MMCSS_SFIO_PRIORITY: &str = "SFIO Priority";
+
 /// Optimizer for GameDVR (HKCU - unelevated)
 ///
 /// Disables GameDVR by setting:
 /// - HKCU\System\GameConfigStore\GameDVR_Enabled = 0
 /// - HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR\AppCaptureEnabled = 0
-pub struct GameDVROptimizer;
+///
+/// Paths can be overridden for testing via `with_paths()`.
+pub struct GameDVROptimizer {
+    path1: &'static str,
+    value1: &'static str,
+    path2: &'static str,
+    value2: &'static str,
+}
+
+impl GameDVROptimizer {
+    /// Create with production default paths
+    pub fn new() -> Self {
+        Self {
+            path1: GAMEDVR_PATH_1,
+            value1: GAMEDVR_VALUE_1,
+            path2: GAMEDVR_PATH_2,
+            value2: GAMEDVR_VALUE_2,
+        }
+    }
+
+    /// Create with custom paths (for testing)
+    pub fn with_paths(path1: &'static str, value1: &'static str, path2: &'static str, value2: &'static str) -> Self {
+        Self { path1, value1, path2, value2 }
+    }
+}
+
+impl Default for GameDVROptimizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Optimizer for GameDVROptimizer {
     fn id(&self) -> &'static str {
@@ -23,35 +65,29 @@ impl Optimizer for GameDVROptimizer {
     fn apply(&self, _ctx: &ApplyCtx) -> Result<Value> {
         let mut values = serde_json::Map::new();
 
-        // Path 1: HKCU\System\GameConfigStore\GameDVR_Enabled
-        let path1 = r"System\GameConfigStore";
-        let value1 = "GameDVR_Enabled";
-
-        let old_1 = read_dword(HKEY_CURRENT_USER, path1, value1)
-            .with_context(|| format!("Failed to read {}\\{}", path1, value1))?;
-        let key1 = format!("{}::{}", path1, value1);
+        // Path 1
+        let old_1 = read_dword(HKEY_CURRENT_USER, self.path1, self.value1)
+            .with_context(|| format!("Failed to read {}\\{}", self.path1, self.value1))?;
+        let key1 = format!("{}::{}", self.path1, self.value1);
         match old_1 {
             Some(v) => values.insert(key1, json!(v)),
             None => values.insert(key1, Value::Null),
         };
 
-        write_dword(HKEY_CURRENT_USER, path1, value1, 0)
-            .with_context(|| format!("Failed to write {}\\{}", path1, value1))?;
+        write_dword(HKEY_CURRENT_USER, self.path1, self.value1, 0)
+            .with_context(|| format!("Failed to write {}\\{}", self.path1, self.value1))?;
 
-        // Path 2: HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR\AppCaptureEnabled
-        let path2 = r"SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR";
-        let value2 = "AppCaptureEnabled";
-
-        let old_2 = read_dword(HKEY_CURRENT_USER, path2, value2)
-            .with_context(|| format!("Failed to read {}\\{}", path2, value2))?;
-        let key2 = format!("{}::{}", path2, value2);
+        // Path 2
+        let old_2 = read_dword(HKEY_CURRENT_USER, self.path2, self.value2)
+            .with_context(|| format!("Failed to read {}\\{}", self.path2, self.value2))?;
+        let key2 = format!("{}::{}", self.path2, self.value2);
         match old_2 {
             Some(v) => values.insert(key2, json!(v)),
             None => values.insert(key2, Value::Null),
         };
 
-        write_dword(HKEY_CURRENT_USER, path2, value2, 0)
-            .with_context(|| format!("Failed to write {}\\{}", path2, value2))?;
+        write_dword(HKEY_CURRENT_USER, self.path2, self.value2, 0)
+            .with_context(|| format!("Failed to write {}\\{}", self.path2, self.value2))?;
 
         Ok(json!({ "values": values }))
     }
@@ -93,7 +129,29 @@ impl Optimizer for GameDVROptimizer {
 /// - GPU Priority = 8 (DWORD)
 /// - Priority = 6 (DWORD)
 /// - SFIO Priority = "High" (REG_SZ)
-pub struct MMCSSOptimizer;
+///
+/// Path can be overridden for testing via `with_path()`.
+pub struct MMCSSOptimizer {
+    path: &'static str,
+}
+
+impl MMCSSOptimizer {
+    /// Create with production default path
+    pub fn new() -> Self {
+        Self { path: MMCSS_PATH }
+    }
+
+    /// Create with custom path (for testing)
+    pub fn with_path(path: &'static str) -> Self {
+        Self { path }
+    }
+}
+
+impl Default for MMCSSOptimizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Optimizer for MMCSSOptimizer {
     fn id(&self) -> &'static str {
@@ -107,43 +165,40 @@ impl Optimizer for MMCSSOptimizer {
     fn apply(&self, _ctx: &ApplyCtx) -> Result<Value> {
         let mut values = serde_json::Map::new();
 
-        let path = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games";
+        let path = self.path;
 
         // GPU Priority = 8 (DWORD)
-        let gpu_priority_val = "GPU Priority";
-        let old_gpu = read_dword(HKEY_LOCAL_MACHINE, path, gpu_priority_val)
-            .with_context(|| format!("Failed to read {}\\{}", path, gpu_priority_val))?;
-        let key_gpu = format!("{}::{}", path, gpu_priority_val);
+        let old_gpu = read_dword(HKEY_LOCAL_MACHINE, path, MMCSS_GPU_PRIORITY)
+            .with_context(|| format!("Failed to read {}\\{}", path, MMCSS_GPU_PRIORITY))?;
+        let key_gpu = format!("{}::{}", path, MMCSS_GPU_PRIORITY);
         match old_gpu {
             Some(v) => values.insert(key_gpu, json!(v)),
             None => values.insert(key_gpu, Value::Null),
         };
-        write_dword(HKEY_LOCAL_MACHINE, path, gpu_priority_val, 8)
-            .with_context(|| format!("Failed to write {}\\{}", path, gpu_priority_val))?;
+        write_dword(HKEY_LOCAL_MACHINE, path, MMCSS_GPU_PRIORITY, 8)
+            .with_context(|| format!("Failed to write {}\\{}", path, MMCSS_GPU_PRIORITY))?;
 
         // Priority = 6 (DWORD)
-        let priority_val = "Priority";
-        let old_priority = read_dword(HKEY_LOCAL_MACHINE, path, priority_val)
-            .with_context(|| format!("Failed to read {}\\{}", path, priority_val))?;
-        let key_priority = format!("{}::{}", path, priority_val);
+        let old_priority = read_dword(HKEY_LOCAL_MACHINE, path, MMCSS_PRIORITY)
+            .with_context(|| format!("Failed to read {}\\{}", path, MMCSS_PRIORITY))?;
+        let key_priority = format!("{}::{}", path, MMCSS_PRIORITY);
         match old_priority {
             Some(v) => values.insert(key_priority, json!(v)),
             None => values.insert(key_priority, Value::Null),
         };
-        write_dword(HKEY_LOCAL_MACHINE, path, priority_val, 6)
-            .with_context(|| format!("Failed to write {}\\{}", path, priority_val))?;
+        write_dword(HKEY_LOCAL_MACHINE, path, MMCSS_PRIORITY, 6)
+            .with_context(|| format!("Failed to write {}\\{}", path, MMCSS_PRIORITY))?;
 
         // SFIO Priority = "High" (REG_SZ)
-        let sfio_priority_val = "SFIO Priority";
-        let old_sfio = read_sz(HKEY_LOCAL_MACHINE, path, sfio_priority_val)
-            .with_context(|| format!("Failed to read {}\\{}", path, sfio_priority_val))?;
-        let key_sfio = format!("{}::{}", path, sfio_priority_val);
+        let old_sfio = read_sz(HKEY_LOCAL_MACHINE, path, MMCSS_SFIO_PRIORITY)
+            .with_context(|| format!("Failed to read {}\\{}", path, MMCSS_SFIO_PRIORITY))?;
+        let key_sfio = format!("{}::{}", path, MMCSS_SFIO_PRIORITY);
         match old_sfio {
             Some(v) => values.insert(key_sfio, json!(v)),
             None => values.insert(key_sfio, Value::Null),
         };
-        write_sz(HKEY_LOCAL_MACHINE, path, sfio_priority_val, "High")
-            .with_context(|| format!("Failed to write {}\\{}", path, sfio_priority_val))?;
+        write_sz(HKEY_LOCAL_MACHINE, path, MMCSS_SFIO_PRIORITY, "High")
+            .with_context(|| format!("Failed to write {}\\{}", path, MMCSS_SFIO_PRIORITY))?;
 
         Ok(json!({ "values": values }))
     }
@@ -165,7 +220,7 @@ impl Optimizer for MMCSSOptimizer {
 
             if old_value.is_null() {
                 // Value was absent before - determine type from name and delete appropriately
-                if name == "SFIO Priority" {
+                if name == MMCSS_SFIO_PRIORITY {
                     delete_value(HKEY_LOCAL_MACHINE, path, name)
                         .with_context(|| format!("Failed to delete {}\\{}", path, name))?;
                 } else {
