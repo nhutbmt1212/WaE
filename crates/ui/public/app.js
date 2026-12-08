@@ -20,6 +20,7 @@
         games: [],
         editingGameName: null,
         availableTiers: [],
+        processes: [],
 
         // Settings
         autostartEnabled: false,
@@ -54,6 +55,12 @@
 
         // Games
         els.btnAddGame = document.getElementById('btn-add-game');
+        els.btnPickProcess = document.getElementById('btn-pick-process');
+        els.processPickerModal = document.getElementById('process-picker-modal');
+        els.processPickerClose = document.getElementById('process-picker-close');
+        els.processSearch = document.getElementById('process-search');
+        els.processList = document.getElementById('process-list');
+        els.processPickerStatus = document.getElementById('process-picker-status');
         els.gamesList = document.getElementById('games-list');
         els.gameTierModal = document.getElementById('game-tier-modal');
         els.modalGameName = document.getElementById('modal-game-name');
@@ -381,6 +388,18 @@
         if (els.btnAddGame) {
             els.btnAddGame.addEventListener('click', handleAddGame);
         }
+        if (els.btnPickProcess) {
+            els.btnPickProcess.addEventListener('click', openProcessPicker);
+        }
+        if (els.processPickerModal) {
+            els.processPickerClose.addEventListener('click', closeProcessPicker);
+            els.processPickerModal.addEventListener('click', (e) => {
+                if (e.target === els.processPickerModal) closeProcessPicker();
+            });
+        }
+        if (els.processSearch) {
+            els.processSearch.addEventListener('input', renderProcessList);
+        }
         if (els.gameTierModal) {
             els.gameTierModal.addEventListener('close', onTierModalClose);
             const form = els.gameTierModal.querySelector('form');
@@ -392,6 +411,74 @@
             els.reservedCoresInput.addEventListener('input', validateReservedCores);
         }
     }
+
+    // --- Process picker (Task-Manager-style) -----------------------------------
+
+    async function openProcessPicker() {
+        if (!els.processPickerModal) return;
+        els.processPickerModal.showModal();
+        els.processSearch.value = '';
+        els.processPickerStatus.textContent = 'Đang tải tiến trình…';
+        els.processList.innerHTML = '';
+        try {
+            state.processes = await invoke('list_running_processes');
+            els.processPickerStatus.textContent =
+                `${state.processes.length} tiến trình đang chạy — nhấn vào tiến trình để thêm làm game`;
+        } catch (error) {
+            state.processes = [];
+            els.processPickerStatus.textContent = `Không tải được danh sách tiến trình: ${error}`;
+            return;
+        }
+        renderProcessList();
+    }
+
+    function closeProcessPicker() {
+        if (els.processPickerModal) els.processPickerModal.close();
+    }
+
+    function processMatchesSearch(proc, query) {
+        const q = query.toLowerCase();
+        return proc.name.toLowerCase().includes(q) || proc.exe.toLowerCase().includes(q);
+    }
+
+    function renderProcessList() {
+        const query = els.processSearch ? els.processSearch.value.trim() : '';
+        const filtered = query
+            ? state.processes.filter(p => processMatchesSearch(p, query))
+            : state.processes;
+
+        if (filtered.length === 0) {
+            els.processList.innerHTML =
+                '<div class="process-list__empty">Không có tiến trình nào khớp.</div>';
+            return;
+        }
+
+        els.processList.innerHTML = filtered.map(p =>
+            `<div class="process-list__row" data-exe="${escapeHtml(p.exe)}">` +
+                `<span class="process-list__name" title="${escapeHtml(p.exe)}">${escapeHtml(p.name)}</span>` +
+                `<span class="process-list__pid">PID ${p.pid}</span>` +
+                `<span class="process-list__path">${escapeHtml(p.exe)}</span>` +
+            `</div>`
+        ).join('');
+
+        els.processList.querySelectorAll('.process-list__row').forEach(row => {
+            row.addEventListener('click', () => addGameFromProcess(row.dataset.exe));
+        });
+    }
+
+    async function addGameFromProcess(exePath) {
+        if (!exePath) return;
+        try {
+            const configPath = await invoke('get_default_config_path');
+            await invoke('add_game', { path: configPath, exe_path: exePath });
+            closeProcessPicker();
+            await refreshGamesList();
+        } catch (error) {
+            alert(`Thêm game thất bại: ${error}`);
+        }
+    }
+
+    // ---------------------------------------------------------------------------
 
     async function handleAddGame() {
         try {

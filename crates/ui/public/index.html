@@ -101,7 +101,10 @@
             <section id="page-games" class="page" aria-labelledby="games-title">
                 <div class="page-header">
                     <h2 id="games-title">Trò chơi</h2>
-                    <button id="btn-add-game" class="btn btn--primary">Thêm game</button>
+                    <div class="page-header__actions">
+                        <button id="btn-pick-process" class="btn btn--secondary">Chọn từ tiến trình đang chạy</button>
+                        <button id="btn-add-game" class="btn btn--primary">Thêm game</button>
+                    </div>
                 </div>
 
                 <div id="games-list" class="games-list">
@@ -130,6 +133,24 @@
                             <button type="submit" class="btn btn--primary">Lưu</button>
                         </footer>
                     </form>
+                </dialog>
+
+                <!-- Process Picker Modal (Task-Manager-style) -->
+                <dialog id="process-picker-modal" class="modal">
+                    <div class="modal__form">
+                        <header class="modal__header">
+                            <h3 class="modal__title">Chọn tiến trình game đang chạy</h3>
+                            <button type="button" id="process-picker-close" class="modal__close" aria-label="Đóng">×</button>
+                        </header>
+                        <div class="modal__body">
+                            <input type="text" id="process-search" class="form-field__input"
+                                placeholder="Tìm tiến trình (theo tên hoặc đường dẫn)…" autocomplete="off">
+                            <p id="process-picker-status" class="form-field__hint">Đang tải tiến trình…</p>
+                            <div id="process-list" class="process-list">
+                                <!-- Process rows will be inserted here -->
+                            </div>
+                        </div>
+                    </div>
                 </dialog>
             </section>
 

@@ -20,6 +20,7 @@ fn main() {
             config_cmd::set_game_tiers,
             config_cmd::list_tiers,
             config_cmd::pick_game_exe,
+            config_cmd::list_running_processes,
             daemon_cmd::daemon_status,
             daemon_cmd::killswitch,
             daemon_cmd::start_daemon,

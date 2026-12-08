@@ -193,6 +193,103 @@ pub fn list_tiers() -> Vec<TierInfo> {
     list_tiers_dto()
 }
 
+/// A running process shown in the process picker (Task Manager style).
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessDto {
+    pub pid: u32,
+    pub name: String,
+    pub exe: String,
+}
+
+/// List running processes with a window of interest: only .exe images,
+/// excluding our own tool's processes (gameboost-ui / gameboost-daemon /
+/// gameboostctl) and system-critical names the user would never game on.
+/// Pure filter logic separated for testability.
+pub fn process_passes_filter(name_lower: &str, exe: &str) -> bool {
+    if !name_lower.ends_with(".exe") {
+        return false;
+    }
+    const EXCLUDED: &[&str] = &[
+        "gameboost-ui.exe",
+        "gameboost-daemon.exe",
+        "gameboostctl.exe",
+        "conhost.exe",
+        "cmd.exe",
+        "dwm.exe",
+        "explorer.exe",
+        "registry.exe",
+        "csrss.exe",
+        "winlogon.exe",
+        "services.exe",
+        "lsass.exe",
+        "smss.exe",
+        "wininit.exe",
+        "svchost.exe",
+        "fontdrvhost.exe",
+        "sihost.exe",
+        "taskhostw.exe",
+        "ctfmon.exe",
+        "searchhost.exe",
+        "shellexperiencehost.exe",
+        "startmenuexperiencehost.exe",
+        "textinputhost.exe",
+        "runtimebroker.exe",
+        "applicationframehost.exe",
+        "systemsettings.exe",
+        "msmpeng.exe",
+        "securityhealthservice.exe",
+        "securityhealthsystray.exe",
+        "wudfhost.exe",
+        "spoolsv.exe",
+        "memory",
+        "system",
+        "system idle process",
+        "wmiadap.exe",
+        "wmiprvse.exe",
+        "dllhost.exe",
+        "audiodg.exe",
+    ];
+    !EXCLUDED.contains(&name_lower)
+        && !exe.is_empty()
+}
+
+/// Tauri command: enumerate running processes for the Task-Manager-style picker.
+#[tauri::command]
+pub fn list_running_processes() -> Vec<ProcessDto> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        ProcessRefreshKind::new().with_exe(UpdateKind::Always),
+    );
+
+    let mut out: Vec<ProcessDto> = sys
+        .processes()
+        .values()
+        .filter_map(|p| {
+            let name = p.name().to_string_lossy().to_string();
+            let exe = p
+                .exe()
+                .map(|e| e.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !process_passes_filter(&name.to_lowercase(), &exe) {
+                return None;
+            }
+            Some(ProcessDto {
+                pid: p.pid().as_u32(),
+                name,
+                exe,
+            })
+        })
+        .collect();
+    out.sort_by_key(|p| p.name.to_lowercase());
+    out.dedup_by(|a, b| {
+        a.exe.eq_ignore_ascii_case(&b.exe)
+    });
+    out
+}
+
 /// Tauri command: open a native file picker for a game .exe.
 /// Runs the dialog from Rust so the frontend doesn't depend on the plugin's
 /// injected JS API (window.__TAURI__.dialog was unreliable in the static build).

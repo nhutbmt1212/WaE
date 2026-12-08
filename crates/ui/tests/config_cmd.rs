@@ -324,3 +324,27 @@ fn get_config_dto_missing_file_returns_default_not_error() {
     assert_eq!(cfg2.games.len(), 1);
     assert_eq!(cfg2.games[0].name, "mygame");
 }
+
+#[test]
+fn process_filter_keeps_only_user_exe_processes() {
+    use gameboost_ui::config_cmd::process_passes_filter;
+
+    // games pass
+    assert!(process_passes_filter("cyberpunk2077.exe", r"C:\Games\Cyberpunk2077\bin\x64\Cyberpunk2077.exe"));
+    assert!(process_passes_filter("mygame.exe", r"D:\MyGame.exe"));
+
+    // non-exe rejected
+    assert!(!process_passes_filter("notepad", r"C:\Windows\notepad.exe"));
+
+    // our own tooling rejected
+    assert!(!process_passes_filter("gameboost-ui.exe", r"D:\WaE\target\release\gameboost-ui.exe"));
+    assert!(!process_passes_filter("gameboost-daemon.exe", r"D:\WaE\target\release\gameboost-daemon.exe"));
+
+    // system processes rejected
+    assert!(!process_passes_filter("svchost.exe", r"C:\Windows\System32\svchost.exe"));
+    assert!(!process_passes_filter("lsass.exe", r"C:\Windows\System32\lsass.exe"));
+    assert!(!process_passes_filter("explorer.exe", r"C:\Windows\explorer.exe"));
+
+    // empty exe path rejected (access-denied processes)
+    assert!(!process_passes_filter("mystery.exe", ""));
+}
